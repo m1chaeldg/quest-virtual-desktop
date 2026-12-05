@@ -1,5 +1,7 @@
 # QuadDesk — Rust Workspace (`quad-desk/`)
 
+> **Looking for installation, user, or build guides?** See the **[Project README](../README.md)**, **[Installation Guide](../docs/INSTALL.md)**, **[User Guide](../docs/USER_GUIDE.md)**, **[Developer & Build Guide](../docs/DEVELOPER_GUIDE.md)**, **[Architecture & Protocol](../docs/ARCHITECTURE_AND_PROTOCOL.md)**, and **[Troubleshooting](../docs/TROUBLESHOOTING.md)**.
+
 Single Cargo workspace sharing identical wire-protocol types between the Windows 11 host (`host-windows`) and the Meta Quest 3 client (`client-quest`).
 
 ## Workspace Layout
