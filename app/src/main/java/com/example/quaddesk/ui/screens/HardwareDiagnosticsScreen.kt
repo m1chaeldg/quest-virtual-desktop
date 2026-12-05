@@ -15,15 +15,18 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.GraphicEq
 import androidx.compose.material.icons.outlined.Memory
 import androidx.compose.material.icons.outlined.Speed
+import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material.icons.outlined.ViewInAr
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -31,7 +34,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import com.example.R
 import com.example.quaddesk.media.DecoderCapabilityInfo
 import com.example.quaddesk.media.DeviceHardwareProfile
 import com.example.quaddesk.network.LocalNetworkInfo
@@ -44,6 +50,8 @@ fun HardwareDiagnosticsScreen(
     profile: DeviceHardwareProfile,
     localNetwork: LocalNetworkInfo,
     telemetry: SessionTelemetry,
+    pairedHostCount: Int = 0,
+    onCopyCommand: (label: String, command: String) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier,
 ) {
     Box(
@@ -67,6 +75,55 @@ fun HardwareDiagnosticsScreen(
                         text = "${profile.deviceModel} • ${profile.androidVersion} • ${profile.primaryAbi}",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+
+            item(key = "setup_readiness_checklist") {
+                SectionCard(
+                    title = stringResource(R.string.setup_checklist_title),
+                    icon = Icons.Outlined.Terminal,
+                ) {
+                    val hasHwVideoDecode =
+                        profile.hevcDecoder?.isHardwareAccelerated == true ||
+                            profile.av1Decoder?.isHardwareAccelerated == true
+                    KeyValueMetricRow(
+                        "Hardware HEVC/AV1 Decode",
+                        if (hasHwVideoDecode) {
+                            "Ready (Zero-Copy Surface)"
+                        } else {
+                            "Software Fallback"
+                        },
+                        positive = hasHwVideoDecode,
+                    )
+                    KeyValueMetricRow(
+                        "LAN / Wi-Fi Transport",
+                        if (localNetwork.isWifiUp) "Ready (${localNetwork.ipv4Address})" else "Offline (Use USB-C Mode)",
+                        positive = localNetwork.isWifiUp,
+                    )
+                    KeyValueMetricRow(
+                        "Paired Windows 11 Workstations",
+                        if (pairedHostCount > 0) "$pairedHostCount Trusted Host(s)" else "Enter 6-Digit PIN on First Connect",
+                        positive = pairedHostCount > 0,
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    CopyableCommandRow(
+                        title = "1. Windows 11 Firewall + MttVDD Setup (Admin PowerShell)",
+                        command = ".\\quad-desk\\scripts\\setup-windows11-host.ps1 -Monitors 3 -Width 2560 -Height 1440",
+                        testTag = "copy_win11_setup_cmd",
+                        onCopy = { onCopyCommand("Windows 11 setup script", it) },
+                    )
+                    CopyableCommandRow(
+                        title = "2. Launch PIN-Protected Host Daemon",
+                        command = "cargo run --release -p quad-desk-host-windows -- serve --codec hevc --fps 60",
+                        testTag = "copy_host_serve_cmd",
+                        onCopy = { onCopyCommand("Host serve command", it) },
+                    )
+                    CopyableCommandRow(
+                        title = "3. Optional Wired USB-C Tunnel (ADB Reverse)",
+                        command = ".\\quad-desk\\scripts\\start-usbc-tunnel.ps1",
+                        testTag = "copy_usbc_tunnel_cmd",
+                        onCopy = { onCopyCommand("USB-C tunnel script", it) },
                     )
                 }
             }
@@ -336,5 +393,52 @@ private fun StatusTag(text: String, color: Color) {
             color = color,
             modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
         )
+    }
+}
+
+@Composable
+private fun CopyableCommandRow(
+    title: String,
+    command: String,
+    testTag: String,
+    onCopy: (String) -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(
+            text = title,
+            style = MaterialTheme.typography.titleSmall,
+        )
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(10.dp),
+            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = command,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.weight(1f),
+                )
+                OutlinedButton(
+                    onClick = { onCopy(command) },
+                    modifier = Modifier.testTag(testTag),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.ContentCopy,
+                        contentDescription = "Copy $title",
+                        modifier = Modifier.size(14.dp),
+                    )
+                }
+            }
+        }
     }
 }

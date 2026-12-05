@@ -26,12 +26,73 @@ object ProtocolConstants {
     // Control TCP opcodes
     const val OP_HANDSHAKE_REQ: Byte = 0x01
     const val OP_HANDSHAKE_RESP: Byte = 0x02
+    const val OP_PAIR_CHALLENGE: Byte = 0x03
+    const val OP_PAIR_AUTH: Byte = 0x04
+    const val OP_PAIR_RESULT: Byte = 0x05
     const val OP_POINTER_EVENT: Byte = 0x10
     const val OP_KEY_EVENT: Byte = 0x11
     const val OP_REQUEST_KEYFRAME: Byte = 0x12
     const val OP_LAYOUT_UPDATE: Byte = 0x13
+    const val OP_CLIPBOARD_UPDATE: Byte = 0x14
     const val OP_PING: Byte = 0x20
     const val OP_PONG: Byte = 0x21
+
+    const val MAX_CLIPBOARD_BYTES = 64 * 1024
+    const val USB_LOOPBACK_IP = "127.0.0.1"
+}
+
+enum class PairStatus(val wireId: Byte) {
+    OK(0),
+    INVALID_PIN(1),
+    INVALID_TOKEN(2),
+    LOCKED_OUT(3),
+    ;
+
+    companion object {
+        fun fromWireId(id: Byte): PairStatus = entries.firstOrNull { it.wireId == id } ?: LOCKED_OUT
+    }
+}
+
+object PairingCrypto {
+    private val PIN_SECRET_PREFIX = "QUADDESK-PIN:".toByteArray(Charsets.UTF_8)
+
+    fun computePinProof(pin: String, nonce: ByteArray, clientId: String): ByteArray {
+        val pinBytes = pin.trim().toByteArray(Charsets.UTF_8)
+        val key = ByteArray(PIN_SECRET_PREFIX.size + pinBytes.size)
+        System.arraycopy(PIN_SECRET_PREFIX, 0, key, 0, PIN_SECRET_PREFIX.size)
+        System.arraycopy(pinBytes, 0, key, PIN_SECRET_PREFIX.size, pinBytes.size)
+        return hmacSha256(key, nonce + clientId.toByteArray(Charsets.UTF_8))
+    }
+
+    fun computeTokenProof(tokenBytes: ByteArray, nonce: ByteArray, clientId: String): ByteArray {
+        return hmacSha256(tokenBytes, nonce + clientId.toByteArray(Charsets.UTF_8))
+    }
+
+    fun hmacSha256(key: ByteArray, message: ByteArray): ByteArray {
+        val mac = javax.crypto.Mac.getInstance("HmacSHA256")
+        mac.init(javax.crypto.spec.SecretKeySpec(key, "HmacSHA256"))
+        return mac.doFinal(message)
+    }
+
+    fun toHex(bytes: ByteArray): String = buildString(bytes.size * 2) {
+        bytes.forEach { b ->
+            val v = b.toInt() and 0xFF
+            append("0123456789abcdef"[v ushr 4])
+            append("0123456789abcdef"[v and 0x0F])
+        }
+    }
+
+    fun fromHex(hex: String): ByteArray? {
+        val clean = hex.trim()
+        if (clean.length % 2 != 0 || clean.isEmpty()) return null
+        val out = ByteArray(clean.length / 2)
+        for (i in out.indices) {
+            val hi = clean[i * 2].digitToIntOrNull(16) ?: return null
+            val lo = clean[i * 2 + 1].digitToIntOrNull(16) ?: return null
+            out[i] = ((hi shl 4) or lo).toByte()
+        }
+        return out
+    }
 }
 
 enum class VideoCodec(
@@ -158,7 +219,11 @@ data class SavedHostProfile(
     val controlPort: Int = ProtocolConstants.CONTROL_TCP_PORT,
     val mediaPort: Int = ProtocolConstants.MEDIA_UDP_PORT,
     val preferredCodec: VideoCodec = VideoCodec.HEVC,
-)
+    val pairingTokenHex: String = "",
+    val lastPairedEpochMs: Long = 0L,
+) {
+    val isPaired: Boolean get() = pairingTokenHex.length == 64
+}
 
 sealed interface ControlMessage {
     data class HandshakeRequest(
@@ -200,6 +265,28 @@ sealed interface ControlMessage {
 
     data class Ping(val clientTimestampUs: Long) : ControlMessage
     data class Pong(val clientTimestampUs: Long, val hostQpcUs: Long) : ControlMessage
+
+    data class PairChallenge(
+        val nonce: ByteArray,
+        val requiresPin: Boolean,
+        val hostId: String,
+    ) : ControlMessage
+
+    data class PairAuth(
+        val clientId: String,
+        val hmacProof: ByteArray,
+    ) : ControlMessage
+
+    data class PairResult(
+        val status: PairStatus,
+        val issuedToken: ByteArray?,
+        val message: String,
+    ) : ControlMessage
+
+    data class ClipboardUpdate(
+        val sequence: Int,
+        val text: String,
+    ) : ControlMessage
 }
 
 object ControlWireCodec {
@@ -304,6 +391,55 @@ object ControlWireCodec {
                     putLong(msg.hostQpcUs)
                 }.array()
             }
+
+            is ControlMessage.PairChallenge -> {
+                val idBytes = msg.hostId.toByteArray(Charsets.UTF_8).take(128).toByteArray()
+                ByteBuffer.allocate(19 + idBytes.size).order(ByteOrder.LITTLE_ENDIAN).apply {
+                    put(ProtocolConstants.OP_PAIR_CHALLENGE)
+                    put(msg.nonce.copyOf(16))
+                    put(if (msg.requiresPin) 1 else 0)
+                    put(idBytes.size.toByte())
+                    put(idBytes)
+                }.array()
+            }
+
+            is ControlMessage.PairAuth -> {
+                val idBytes = msg.clientId.toByteArray(Charsets.UTF_8).take(128).toByteArray()
+                ByteBuffer.allocate(2 + idBytes.size + 32).order(ByteOrder.LITTLE_ENDIAN).apply {
+                    put(ProtocolConstants.OP_PAIR_AUTH)
+                    put(idBytes.size.toByte())
+                    put(idBytes)
+                    put(msg.hmacProof.copyOf(32))
+                }.array()
+            }
+
+            is ControlMessage.PairResult -> {
+                val tok = msg.issuedToken?.takeIf { it.size == 32 }
+                val msgBytes = msg.message.toByteArray(Charsets.UTF_8).take(512).toByteArray()
+                ByteBuffer.allocate(5 + (tok?.size ?: 0) + msgBytes.size).order(ByteOrder.LITTLE_ENDIAN).apply {
+                    put(ProtocolConstants.OP_PAIR_RESULT)
+                    put(msg.status.wireId)
+                    put((tok?.size ?: 0).toByte())
+                    if (tok != null) put(tok)
+                    putShort(msgBytes.size.toShort())
+                    put(msgBytes)
+                }.array()
+            }
+
+            is ControlMessage.ClipboardUpdate -> {
+                val raw = msg.text.toByteArray(Charsets.UTF_8)
+                val safeBytes = if (raw.size <= ProtocolConstants.MAX_CLIPBOARD_BYTES) {
+                    raw
+                } else {
+                    raw.copyOf(ProtocolConstants.MAX_CLIPBOARD_BYTES)
+                }
+                ByteBuffer.allocate(9 + safeBytes.size).order(ByteOrder.LITTLE_ENDIAN).apply {
+                    put(ProtocolConstants.OP_CLIPBOARD_UPDATE)
+                    putInt(msg.sequence)
+                    putInt(safeBytes.size)
+                    put(safeBytes)
+                }.array()
+            }
         }
 
         return ByteBuffer.allocate(4 + body.size).order(ByteOrder.LITTLE_ENDIAN).apply {
@@ -398,6 +534,59 @@ object ControlWireCodec {
             ProtocolConstants.OP_REQUEST_KEYFRAME -> {
                 if (body.size < 2) return null
                 ControlMessage.RequestKeyframe(buf.get().toInt() and 0xFF)
+            }
+
+            ProtocolConstants.OP_PAIR_CHALLENGE -> {
+                if (body.size < 19) return null
+                val nonce = ByteArray(16)
+                buf.get(nonce)
+                val requiresPin = buf.get().toInt() != 0
+                val idLen = buf.get().toInt() and 0xFF
+                if (buf.remaining() < idLen) return null
+                val idBytes = ByteArray(idLen)
+                buf.get(idBytes)
+                ControlMessage.PairChallenge(
+                    nonce = nonce,
+                    requiresPin = requiresPin,
+                    hostId = String(idBytes, Charsets.UTF_8),
+                )
+            }
+
+            ProtocolConstants.OP_PAIR_RESULT -> {
+                if (body.size < 5) return null
+                val status = PairStatus.fromWireId(buf.get())
+                val tokLen = buf.get().toInt() and 0xFF
+                if (buf.remaining() < tokLen + 2) return null
+                val issuedToken = if (tokLen == 32) {
+                    ByteArray(32).also { buf.get(it) }
+                } else {
+                    if (tokLen > 0) buf.position(buf.position() + tokLen)
+                    null
+                }
+                val msgLen = buf.short.toInt() and 0xFFFF
+                if (buf.remaining() < msgLen) return null
+                val msgBytes = ByteArray(msgLen)
+                buf.get(msgBytes)
+                ControlMessage.PairResult(
+                    status = status,
+                    issuedToken = issuedToken,
+                    message = String(msgBytes, Charsets.UTF_8),
+                )
+            }
+
+            ProtocolConstants.OP_CLIPBOARD_UPDATE -> {
+                if (body.size < 9) return null
+                val seq = buf.int
+                val textLen = buf.int
+                if (textLen < 0 || textLen > ProtocolConstants.MAX_CLIPBOARD_BYTES || buf.remaining() < textLen) {
+                    return null
+                }
+                val textBytes = ByteArray(textLen)
+                buf.get(textBytes)
+                ControlMessage.ClipboardUpdate(
+                    sequence = seq,
+                    text = String(textBytes, Charsets.UTF_8),
+                )
             }
 
             else -> null

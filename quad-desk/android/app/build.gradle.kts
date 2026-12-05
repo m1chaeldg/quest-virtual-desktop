@@ -11,20 +11,38 @@ android {
         // Meta Quest 3 / Horizon OS baseline (Android 10+ / API 29+, 64-bit arm64-v8a only)
         minSdk = 29
         targetSdk = 32
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = (project.findProperty("versionCode") as? String)?.toIntOrNull() ?: 1
+        versionName = (project.findProperty("versionName") as? String)?.takeIf { it.isNotBlank() } ?: "0.1.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
     }
 
+    signingConfigs {
+        create("release") {
+            val keystorePath = System.getenv("KEYSTORE_PATH")
+            if (!keystorePath.isNullOrBlank() && file(keystorePath).exists()) {
+                storeFile = file(keystorePath)
+                storePassword = System.getenv("STORE_PASSWORD")
+                keyAlias = System.getenv("KEY_ALIAS")?.takeIf { it.isNotBlank() } ?: "upload"
+                keyPassword = System.getenv("KEY_PASSWORD")
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
-            // Sign with debug key locally for rapid Quest 3 ADB sideloading;
-            // replace with a release keystore for Horizon Store distribution.
-            signingConfig = signingConfigs.getByName("debug")
+            // Uses release keystore when KEYSTORE_PATH is provided in CI; falls back to debug
+            // signing automatically for local builds and unconfigured forks.
+            val releaseKeystorePath = System.getenv("KEYSTORE_PATH")
+            val hasReleaseKeystore = !releaseKeystorePath.isNullOrBlank() && file(releaseKeystorePath).exists()
+            signingConfig = if (hasReleaseKeystore) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
         }
         debug {
             isDebuggable = true

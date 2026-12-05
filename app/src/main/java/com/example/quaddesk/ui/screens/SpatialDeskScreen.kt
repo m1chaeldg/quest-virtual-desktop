@@ -32,11 +32,15 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.outlined.CenterFocusStrong
+import androidx.compose.material.icons.outlined.ContentPasteGo
 import androidx.compose.material.icons.outlined.GridOn
 import androidx.compose.material.icons.outlined.Insights
 import androidx.compose.material.icons.outlined.Keyboard
 import androidx.compose.material.icons.outlined.PanoramaHorizontal
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.RestartAlt
+import androidx.compose.material.icons.outlined.Save
 import androidx.compose.material.icons.outlined.ViewQuilt
 import androidx.compose.material.icons.outlined.VolumeOff
 import androidx.compose.material.icons.outlined.VolumeUp
@@ -79,6 +83,7 @@ import com.example.quaddesk.network.SessionTelemetry
 import com.example.quaddesk.protocol.LayerProjectionMode
 import com.example.quaddesk.protocol.MonitorDescriptor
 import com.example.quaddesk.protocol.SpatialMonitorPose
+import com.example.quaddesk.ui.ClipboardSyncState
 import com.example.quaddesk.ui.DeskArcPreset
 import com.example.quaddesk.ui.PointerOverlayState
 import java.util.Locale
@@ -92,6 +97,7 @@ fun SpatialDeskScreen(
     monitorPoses: Map<Int, SpatialMonitorPose>,
     selectedMonitorId: Int,
     pointerOverlay: PointerOverlayState,
+    clipboardSync: ClipboardSyncState,
     audioMuted: Boolean,
     onSelectMonitor: (Int) -> Unit,
     onApplyArcPreset: (DeskArcPreset) -> Unit,
@@ -103,6 +109,10 @@ fun SpatialDeskScreen(
     onSendTextKeys: (String) -> Unit,
     onSendSpecialKey: (vk: Int, label: String) -> Unit,
     onRequestKeyframe: (Int) -> Unit,
+    onSaveLayout: () -> Unit,
+    onRecenterArc: () -> Unit,
+    onResetLayout: () -> Unit,
+    onPushClipboard: () -> Unit,
     onToggleAudioMute: () -> Unit,
     onTogglePassthroughGrid: () -> Unit,
     onToggleTelemetryHud: () -> Unit,
@@ -198,6 +208,42 @@ fun SpatialDeskScreen(
                         Icon(
                             imageVector = Icons.Outlined.Refresh,
                             contentDescription = "Request IDR keyframe",
+                            modifier = Modifier.size(16.dp),
+                        )
+                    },
+                )
+                AssistChip(
+                    onClick = onSaveLayout,
+                    modifier = Modifier.testTag("toolbar_save_layout"),
+                    label = { Text(stringResource(R.string.action_save_layout)) },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Outlined.Save,
+                            contentDescription = "Save per-host monitor arc layout",
+                            modifier = Modifier.size(16.dp),
+                        )
+                    },
+                )
+                AssistChip(
+                    onClick = onRecenterArc,
+                    modifier = Modifier.testTag("toolbar_recenter_arc"),
+                    label = { Text(stringResource(R.string.action_recenter_arc)) },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Outlined.CenterFocusStrong,
+                            contentDescription = "Recenter spatial monitor arc",
+                            modifier = Modifier.size(16.dp),
+                        )
+                    },
+                )
+                AssistChip(
+                    onClick = onResetLayout,
+                    modifier = Modifier.testTag("toolbar_reset_layout"),
+                    label = { Text(stringResource(R.string.action_reset_layout)) },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Outlined.RestartAlt,
+                            contentDescription = "Reset saved monitor layout",
                             modifier = Modifier.size(16.dp),
                         )
                     },
@@ -365,6 +411,79 @@ fun SpatialDeskScreen(
                                 label = { Text(label, style = MaterialTheme.typography.labelMedium) },
                             )
                         }
+                    }
+                }
+            }
+
+            // Bidirectional Clipboard Sync Card (TCP :9941 OP_CLIPBOARD_UPDATE)
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = MaterialTheme.shapes.large,
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f)),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.ContentPasteGo,
+                                contentDescription = "Bidirectional clipboard sync",
+                                tint = MaterialTheme.colorScheme.secondary,
+                            )
+                            Text(
+                                text = stringResource(R.string.clipboard_sync_title),
+                                style = MaterialTheme.typography.titleMedium,
+                            )
+                        }
+                        if (clipboardSync.directionLabel.isNotBlank()) {
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = MaterialTheme.colorScheme.secondaryContainer,
+                            ) {
+                                Text(
+                                    text = clipboardSync.directionLabel,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                )
+                            }
+                        }
+                    }
+
+                    Text(
+                        text = clipboardSync.lastSyncedText.ifBlank {
+                            stringResource(R.string.clipboard_empty_hint)
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                    )
+
+                    FilledTonalButton(
+                        onClick = onPushClipboard,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("push_clipboard_button"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.ContentPasteGo,
+                            contentDescription = "Push Android clipboard to Windows 11",
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(stringResource(R.string.action_push_clipboard))
                     }
                 }
             }

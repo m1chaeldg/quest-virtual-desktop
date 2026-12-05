@@ -5,6 +5,8 @@ import com.example.quaddesk.protocol.ControlWireCodec
 import com.example.quaddesk.protocol.MediaPacketHeader
 import com.example.quaddesk.protocol.MonitorDescriptor
 import com.example.quaddesk.protocol.MonitorFrameReassembler
+import com.example.quaddesk.protocol.PairStatus
+import com.example.quaddesk.protocol.PairingCrypto
 import com.example.quaddesk.protocol.ProtocolConstants
 import com.example.quaddesk.protocol.ReassembledFrame
 import com.example.quaddesk.protocol.ReassemblyOutcome
@@ -20,6 +22,7 @@ import java.net.SocketTimeoutException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -35,13 +38,25 @@ import kotlinx.coroutines.launch
 sealed interface ConnectionState {
     data object Disconnected : ConnectionState
     data class Connecting(val hostIp: String, val controlPort: Int) : ConnectionState
+    data class AwaitingPin(
+        val hostIp: String,
+        val hostId: String,
+        val controlPort: Int,
+        val isVerifying: Boolean = false,
+        val errorMessage: String? = null,
+    ) : ConnectionState
+
     data class Connected(
         val hostIp: String,
+        val hostId: String,
         val controlPort: Int,
         val mediaPort: Int,
         val negotiatedCodec: VideoCodec,
         val monitors: List<MonitorDescriptor>,
+        val isAuthenticated: Boolean = true,
+        val isUsbTunnel: Boolean = false,
     ) : ConnectionState
+
     data class Error(val hostIp: String, val message: String) : ConnectionState
 }
 
@@ -66,13 +81,15 @@ data class SessionTelemetry(
 )
 
 /**
- * Manages the live TCP control channel (port 9941) and UDP media stream receiver (port 9942)
- * per the QuadDesk wire protocol.
+ * Manages the live TCP control channel (port 9941) with HMAC-SHA256 PIN/token pairing,
+ * bidirectional clipboard sync, and UDP media stream receiver (port 9942).
  */
 class QuadDeskSessionClient(
     private val scope: CoroutineScope,
     private val onVideoFrame: (ReassembledFrame) -> Unit,
     private val onAudioPacket: (timestampUs: Long, opusBytes: ByteArray) -> Unit,
+    private val onClipboardReceived: (text: String) -> Unit = {},
+    private val onPairingTokenIssued: (hostIp: String, hostId: String, tokenHex: String) -> Unit = { _, _, _ -> },
 ) {
     private val _connectionState = MutableStateFlow<ConnectionState>(ConnectionState.Disconnected)
     val connectionState: StateFlow<ConnectionState> = _connectionState.asStateFlow()
@@ -82,7 +99,9 @@ class QuadDeskSessionClient(
 
     private var sessionJob: Job? = null
     private var outboundQueue = Channel<ControlMessage>(capacity = 128)
+    private var pinInputChannel = Channel<String>(capacity = 4)
     private val reassemblers = ConcurrentHashMap<Int, MonitorFrameReassembler>()
+    private val clipboardSeq = AtomicInteger(1)
 
     private val monitorBytesWindow = ConcurrentHashMap<Int, AtomicLong>()
     private val monitorFramesWindow = ConcurrentHashMap<Int, AtomicLong>()
@@ -98,6 +117,8 @@ class QuadDeskSessionClient(
         controlPort: Int = ProtocolConstants.CONTROL_TCP_PORT,
         mediaPort: Int = ProtocolConstants.MEDIA_UDP_PORT,
         preferredCodec: VideoCodec = VideoCodec.HEVC,
+        clientId: String = "android-quaddesk",
+        savedPairingTokenHex: String? = null,
     ) {
         disconnect()
         val cleanIp = hostIp.trim()
@@ -108,6 +129,7 @@ class QuadDeskSessionClient(
 
         _connectionState.value = ConnectionState.Connecting(cleanIp, controlPort)
         outboundQueue = Channel(capacity = 128)
+        pinInputChannel = Channel(capacity = 4)
         resetCounters()
 
         sessionJob = scope.launch(Dispatchers.IO) {
@@ -124,7 +146,7 @@ class QuadDeskSessionClient(
 
                 tcpSocket = Socket().apply {
                     tcpNoDelay = true
-                    soTimeout = 5000
+                    soTimeout = 10_000
                     connect(InetSocketAddress(cleanIp, controlPort), 4000)
                 }
 
@@ -141,8 +163,126 @@ class QuadDeskSessionClient(
                 dataOut.write(ControlWireCodec.encodeFrame(req))
                 dataOut.flush()
 
-                // Read HandshakeResponse (or fall back to default monitor 0 if host streams raw)
-                val handshakeResp = readControlFrame(dataIn) as? ControlMessage.HandshakeResponse
+                // Negotiate optional HMAC-SHA256 PIN/token pairing before HandshakeResponse
+                var authenticated = false
+                var resolvedHostId = cleanIp
+                var handshakeResp: ControlMessage.HandshakeResponse? = null
+                var triedSavedToken = false
+
+                while (isActive && handshakeResp == null) {
+                    val inbound = readControlFrame(dataIn)
+                        ?: throw IllegalStateException("Host closed connection during handshake")
+
+                    when (inbound) {
+                        is ControlMessage.PairChallenge -> {
+                            resolvedHostId = inbound.hostId.ifBlank { cleanIp }
+                            val savedTokenBytes = savedPairingTokenHex
+                                ?.takeIf { !triedSavedToken }
+                                ?.let { PairingCrypto.fromHex(it) }
+                                ?.takeIf { it.size == 32 }
+
+                            if (savedTokenBytes != null) {
+                                triedSavedToken = true
+                                val proof = PairingCrypto.computeTokenProof(
+                                    savedTokenBytes,
+                                    inbound.nonce,
+                                    clientId,
+                                )
+                                dataOut.write(
+                                    ControlWireCodec.encodeFrame(
+                                        ControlMessage.PairAuth(clientId, proof),
+                                    ),
+                                )
+                                dataOut.flush()
+                            } else {
+                                // Interactive 6-digit PIN loop until host accepts or locks out
+                                var lastError: String? = null
+                                var paired = false
+                                while (isActive && !paired) {
+                                    _connectionState.value = ConnectionState.AwaitingPin(
+                                        hostIp = cleanIp,
+                                        hostId = resolvedHostId,
+                                        controlPort = controlPort,
+                                        isVerifying = false,
+                                        errorMessage = lastError,
+                                    )
+                                    val pin = pinInputChannel.receive()
+                                    _connectionState.value = ConnectionState.AwaitingPin(
+                                        hostIp = cleanIp,
+                                        hostId = resolvedHostId,
+                                        controlPort = controlPort,
+                                        isVerifying = true,
+                                        errorMessage = null,
+                                    )
+                                    val proof = PairingCrypto.computePinProof(
+                                        pin = pin,
+                                        nonce = inbound.nonce,
+                                        clientId = clientId,
+                                    )
+                                    dataOut.write(
+                                        ControlWireCodec.encodeFrame(
+                                            ControlMessage.PairAuth(clientId, proof),
+                                        ),
+                                    )
+                                    dataOut.flush()
+
+                                    val resultMsg = readControlFrame(dataIn) as? ControlMessage.PairResult
+                                        ?: throw IllegalStateException("Host closed connection during PIN verification")
+                                    when (resultMsg.status) {
+                                        PairStatus.OK -> {
+                                            authenticated = true
+                                            paired = true
+                                            resultMsg.issuedToken?.let { tok ->
+                                                onPairingTokenIssued(
+                                                    cleanIp,
+                                                    resolvedHostId,
+                                                    PairingCrypto.toHex(tok),
+                                                )
+                                            }
+                                        }
+
+                                        PairStatus.LOCKED_OUT -> {
+                                            throw IllegalStateException(
+                                                resultMsg.message.ifBlank { "Too many failed PIN attempts." },
+                                            )
+                                        }
+
+                                        PairStatus.INVALID_PIN, PairStatus.INVALID_TOKEN -> {
+                                            lastError = resultMsg.message.ifBlank {
+                                                "Incorrect 6-digit PIN. Check the Windows 11 host console."
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        is ControlMessage.PairResult -> {
+                            if (inbound.status == PairStatus.OK) {
+                                authenticated = true
+                                inbound.issuedToken?.let { tok ->
+                                    onPairingTokenIssued(
+                                        cleanIp,
+                                        resolvedHostId,
+                                        PairingCrypto.toHex(tok),
+                                    )
+                                }
+                            } else {
+                                // Saved token was stale or revoked -> reconnect cleanly without token
+                                throw IllegalStateException(
+                                    "Saved pairing expired on $resolvedHostId. Reconnect to enter the 6-digit PIN.",
+                                )
+                            }
+                        }
+
+                        is ControlMessage.HandshakeResponse -> {
+                            handshakeResp = inbound
+                        }
+
+                        else -> Unit
+                    }
+                }
+
                 val negotiatedCodec = handshakeResp?.negotiatedCodec ?: preferredCodec
                 val monitors = handshakeResp?.monitors?.ifEmpty { defaultFallbackMonitors() }
                     ?: defaultFallbackMonitors()
@@ -151,10 +291,13 @@ class QuadDeskSessionClient(
 
                 _connectionState.value = ConnectionState.Connected(
                     hostIp = cleanIp,
+                    hostId = resolvedHostId,
                     controlPort = controlPort,
                     mediaPort = udpSocket.localPort,
                     negotiatedCodec = negotiatedCodec,
                     monitors = monitors,
+                    isAuthenticated = authenticated,
+                    isUsbTunnel = cleanIp == ProtocolConstants.USB_LOOPBACK_IP,
                 )
 
                 val udpJob = launch(Dispatchers.IO) { runUdpMediaLoop(udpSocket) }
@@ -189,10 +332,15 @@ class QuadDeskSessionClient(
         }
     }
 
+    fun submitPairingPin(pin: String) {
+        pinInputChannel.trySend(pin.trim())
+    }
+
     fun disconnect() {
         sessionJob?.cancel()
         sessionJob = null
         outboundQueue.close()
+        pinInputChannel.close()
         reassemblers.values.forEach { it.reset() }
         reassemblers.clear()
         _connectionState.value = ConnectionState.Disconnected
@@ -217,6 +365,13 @@ class QuadDeskSessionClient(
         outboundQueue.trySend(ControlMessage.KeyEvent(keyCode, isDown, modifiersMask))
     }
 
+    fun sendClipboardUpdate(text: String) {
+        if (_connectionState.value !is ConnectionState.Connected) return
+        if (text.isEmpty()) return
+        val seq = clipboardSeq.getAndIncrement()
+        outboundQueue.trySend(ControlMessage.ClipboardUpdate(seq, text))
+    }
+
     fun requestKeyframe(monitorId: Int) {
         monitorIdrCounts.getOrPut(monitorId) { AtomicLong(0L) }.incrementAndGet()
         if (_connectionState.value !is ConnectionState.Connected) return
@@ -236,7 +391,7 @@ class QuadDeskSessionClient(
         val lenBytes = ByteArray(4)
         dataIn.readFully(lenBytes)
         val length = ByteBuffer.wrap(lenBytes).order(ByteOrder.LITTLE_ENDIAN).int
-        if (length <= 0 || length > 65_536) return null
+        if (length <= 0 || length > 98_304) return null
         val body = ByteArray(length)
         dataIn.readFully(body)
         return ControlWireCodec.decodeBody(body)
@@ -256,6 +411,12 @@ class QuadDeskSessionClient(
                     negotiatedCodec = msg.negotiatedCodec,
                     monitors = msg.monitors.ifEmpty { current.monitors },
                 )
+            }
+
+            is ControlMessage.ClipboardUpdate -> {
+                if (msg.text.isNotEmpty()) {
+                    onClipboardReceived(msg.text)
+                }
             }
 
             else -> Unit

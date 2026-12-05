@@ -205,6 +205,30 @@ cargo test -p quad-desk-client-quest
    - Point at any virtual monitor (or hold Grip on it) and press the **A** button (`/user/hand/right/input/a/click`) on the Quest Touch controller to toggle that display on the fly between a flat `XrCompositionLayerQuad` and a curved `XrCompositionLayerCylinderKHR` (gracefully falling back to `Quad` if the runtime lacks `XR_KHR_composition_layer_cylinder`).
    - `SpatialWindowManager` switches hit-testing automatically to exact ray-cylinder intersection (`intersect_ray_with_cylinder`) when a monitor is curved so pointer clicks remain millimeter-accurate across the arc, and syncs the updated `curved_cylinder` state over TCP `9941` via `LayoutUpdate`.
 
+## CI/CD & Versioning (GitHub Actions + Nerdbank.GitVersioning)
+
+The repository uses **Nerdbank.GitVersioning** (`version.json` at the repo root) and `.github/workflows/build-and-release.yml` to build, version, and publish all three targets together:
+
+- **Windows 11 Host (`x64`):** `QuadDesk-Host-Windows-x64-<version>.zip` (`quad-desk-host.exe` + PowerShell scripts + docs)
+- **Meta Quest 3 OpenXR (`arm64-v8a`):** `QuadDesk-Quest3-arm64-<version>.apk` (built with `openxr-static`)
+- **Android Companion App:** `QuadDesk-Android-<version>.apk`
+- **Checksums:** `SHA256SUMS.txt`
+
+### Release Triggers
+
+- **Pull Requests to `main`:** Runs tests and builds all three targets without creating a release.
+- **Push to `main`:** Builds all targets and creates/updates a **Draft GitHub Release**.
+- **Push `v*` tag or manual `workflow_dispatch`:** Builds all targets and publishes a live GitHub Release.
+
+### Optional Android / Quest Release Signing Secrets
+
+Configure these repository secrets in GitHub (**Settings → Secrets and variables → Actions**) to enable release-signed APKs. If omitted, CI automatically falls back to debug signing (`-debug.apk`):
+
+- `ANDROID_KEYSTORE_BASE64`: Base64-encoded `.jks` keystore file
+- `ANDROID_STORE_PASSWORD`: Keystore password
+- `ANDROID_KEY_PASSWORD`: Key password
+- `ANDROID_KEY_ALIAS` *(optional)*: Key alias (defaults to `upload`)
+
 
 
 

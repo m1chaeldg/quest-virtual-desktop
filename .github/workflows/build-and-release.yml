@@ -1,0 +1,576 @@
+name: Build & Release QuadDesk
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      draft:
+        description: 'Create as a draft GitHub Release instead of publishing immediately'
+        required: false
+        type: boolean
+        default: false
+      prerelease:
+        description: 'Force mark the GitHub Release as a pre-release'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Job 1: Compute unified semantic version via Nerdbank.GitVersioning (NBGV)
+  # ---------------------------------------------------------------------------
+  version:
+    name: Version (Nerdbank.GitVersioning)
+    runs-on: ubuntu-latest
+    outputs:
+      sem_ver_2: ${{ steps.meta.outputs.sem_ver_2 }}
+      simple_version: ${{ steps.meta.outputs.simple_version }}
+      cargo_version: ${{ steps.meta.outputs.cargo_version }}
+      android_version_code: ${{ steps.meta.outputs.android_version_code }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      is_draft: ${{ steps.meta.outputs.is_draft }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      public_release: ${{ steps.nbgv.outputs.PublicRelease }}
+      git_commit_short: ${{ steps.nbgv.outputs.GitCommitIdShort }}
+    steps:
+      - name: Checkout repository (full history for NBGV)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Calculate version with Nerdbank.GitVersioning
+        id: nbgv
+        uses: dotnet/nbgv@v0.5.2
+        with:
+          setCommonVars: true
+
+      - name: Derive release & platform version metadata
+        id: meta
+        shell: bash
+        env:
+          SEM_VER_2: ${{ steps.nbgv.outputs.SemVer2 }}
+          SIMPLE_VERSION: ${{ steps.nbgv.outputs.SimpleVersion }}
+          MAJOR_MINOR: ${{ steps.nbgv.outputs.MajorMinorVersion }}
+          VERSION_HEIGHT: ${{ steps.nbgv.outputs.VersionHeight }}
+          PRERELEASE_VERSION: ${{ steps.nbgv.outputs.PrereleaseVersion }}
+          PUBLIC_RELEASE: ${{ steps.nbgv.outputs.PublicRelease }}
+          GIT_COMMIT_SHORT: ${{ steps.nbgv.outputs.GitCommitIdShort }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_DRAFT: ${{ inputs.draft }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+
+          IFS='.' read -r MAJOR MINOR <<< "${MAJOR_MINOR:-0.1}"
+          MAJOR="${MAJOR:-0}"
+          MINOR="${MINOR:-1}"
+          HEIGHT="${VERSION_HEIGHT:-0}"
+
+          # Monotonic Android versionCode derived from NBGV major.minor + commit height
+          ANDROID_VERSION_CODE=$(( MAJOR * 1000000 + MINOR * 10000 + HEIGHT ))
+          if (( ANDROID_VERSION_CODE < 1 )); then
+            ANDROID_VERSION_CODE=1
+          fi
+
+          # Cargo requires SemVer 2.0.0; NBGV SemVer2 is strictly SemVer 2.0 compliant
+          CARGO_VERSION="${SEM_VER_2}"
+
+          # Preserve exact pushed tag name on v* tag pushes; otherwise derive v<SemVer2>
+          if [[ "${REF_TYPE}" == "tag" ]]; then
+            RELEASE_TAG="${REF_NAME}"
+          else
+            SAFE_TAG_VER="${SEM_VER_2//+/-}"
+            RELEASE_TAG="v${SAFE_TAG_VER}"
+          fi
+
+          # Draft release on main push; published on v* tag push or manual workflow_dispatch
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+            if [[ "${INPUT_DRAFT}" == "true" ]]; then
+              IS_DRAFT="true"
+            else
+              IS_DRAFT="false"
+            fi
+          elif [[ "${REF_TYPE}" == "tag" ]]; then
+            IS_DRAFT="false"
+          else
+            IS_DRAFT="true"
+          fi
+
+          if [[ "${INPUT_PRERELEASE}" == "true" || -n "${PRERELEASE_VERSION}" || "${PUBLIC_RELEASE}" != "true" ]]; then
+            IS_PRERELEASE="true"
+          else
+            IS_PRERELEASE="false"
+          fi
+
+          {
+            echo "sem_ver_2=${SEM_VER_2}"
+            echo "simple_version=${SIMPLE_VERSION}"
+            echo "cargo_version=${CARGO_VERSION}"
+            echo "android_version_code=${ANDROID_VERSION_CODE}"
+            echo "release_tag=${RELEASE_TAG}"
+            echo "is_draft=${IS_DRAFT}"
+            echo "is_prerelease=${IS_PRERELEASE}"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### Nerdbank.GitVersioning Summary"
+            echo "| Property | Value |"
+            echo "| :--- | :--- |"
+            echo "| **SemVer2** | \`${SEM_VER_2}\` |"
+            echo "| **SimpleVersion** | \`${SIMPLE_VERSION}\` |"
+            echo "| **Android versionCode** | \`${ANDROID_VERSION_CODE}\` |"
+            echo "| **Release Tag** | \`${RELEASE_TAG}\` |"
+            echo "| **PublicRelease** | \`${PUBLIC_RELEASE}\` |"
+            echo "| **Draft Release** | \`${IS_DRAFT}\` |"
+            echo "| **Pre-release** | \`${IS_PRERELEASE}\` |"
+            echo "| **Commit** | \`${GIT_COMMIT_SHORT}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ---------------------------------------------------------------------------
+  # Job 2: Build Windows 11 Host Daemon (quad-desk-host-windows)
+  # ---------------------------------------------------------------------------
+  build-host-windows:
+    name: Build Windows 11 Host (x64)
+    needs: version
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo workspace
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: quad-desk -> target
+          key: host-windows-x64
+
+      - name: Stamp NBGV version into Rust workspace
+        shell: pwsh
+        env:
+          CARGO_VERSION: ${{ needs.version.outputs.cargo_version }}
+        run: |
+          $cargoToml = "quad-desk/Cargo.toml"
+          $content = Get-Content -Raw -Path $cargoToml
+          $updated = [regex]::Replace(
+            $content,
+            '(?ms)(\[workspace\.package\][^\[]*?version\s*=\s*")[^"]+(")',
+            "`${1}$($env:CARGO_VERSION)`${2}",
+            1
+          )
+          if ($updated -eq $content -and $content -notmatch [regex]::Escape("version = `"$($env:CARGO_VERSION)`"")) {
+            throw "Failed to stamp workspace version in $cargoToml"
+          }
+          Set-Content -Path $cargoToml -Value $updated -NoNewline
+
+      - name: Run protocol & Windows host unit tests
+        working-directory: quad-desk
+        shell: pwsh
+        run: |
+          cargo test -p quad-desk-protocol --locked 2>$null; if ($LASTEXITCODE -ne 0) { cargo test -p quad-desk-protocol }
+          cargo test -p quad-desk-host-windows
+
+      - name: Build Windows 11 host daemon (release)
+        working-directory: quad-desk
+        shell: pwsh
+        run: |
+          cargo build --release -p quad-desk-host-windows
+          .\target\release\quad-desk-host.exe --version
+
+      - name: Package Windows host bundle & SHA-256 checksum
+        shell: pwsh
+        env:
+          SEM_VER_2: ${{ needs.version.outputs.sem_ver_2 }}
+          GIT_COMMIT_SHORT: ${{ needs.version.outputs.git_commit_short }}
+        run: |
+          $stageDir = Join-Path $env:RUNNER_TEMP "quad-desk-host-stage"
+          $outDir = Join-Path $PWD "dist/host-windows"
+          New-Item -ItemType Directory -Force -Path $stageDir, (Join-Path $stageDir "scripts"), $outDir | Out-Null
+
+          Copy-Item "quad-desk/target/release/quad-desk-host.exe" -Destination $stageDir
+          Copy-Item "quad-desk/scripts/*.ps1" -Destination (Join-Path $stageDir "scripts")
+          Copy-Item "quad-desk/README.md" -Destination $stageDir
+          Set-Content -Path (Join-Path $stageDir "VERSION.txt") -Value "QuadDesk Host $($env:SEM_VER_2) ($($env:GIT_COMMIT_SHORT))"
+
+          $safeVer = $env:SEM_VER_2 -replace '\+', '-'
+          $zipName = "QuadDesk-Host-Windows-x64-$safeVer.zip"
+          $zipPath = Join-Path $outDir $zipName
+          Compress-Archive -Path "$stageDir\*" -DestinationPath $zipPath -Force
+
+          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          [System.IO.File]::WriteAllText("$zipPath.sha256", "$hash  $zipName`n", [System.Text.UTF8Encoding]::new($false))
+
+          $sizeMb = [math]::Round((Get-Item $zipPath).Length / 1MB, 2)
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value @(
+            "### Windows 11 Host Artifact"
+            "- **File:** ``$zipName`` (${sizeMb} MB)"
+            "- **Version:** ``$($env:SEM_VER_2)``"
+            "- **SHA-256:** ``$hash``"
+          )
+
+      - name: Upload Windows host artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: host-windows
+          path: dist/host-windows/*
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # Job 3: Build Meta Quest 3 Native OpenXR APK (arm64-v8a, static OpenXR)
+  # ---------------------------------------------------------------------------
+  build-quest-apk:
+    name: Build Meta Quest 3 OpenXR APK (arm64-v8a)
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install native build dependencies (CMake, Ninja, Autotools)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake \
+            ninja-build \
+            pkg-config \
+            autoconf \
+            automake \
+            libtool
+
+      - name: Install Rust stable toolchain with aarch64-linux-android target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+
+      - name: Cache Cargo workspace
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: quad-desk -> target
+          key: quest-arm64-openxr-static
+
+      - name: Resolve Android NDK environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          NDK_PATH="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [[ -z "${NDK_PATH}" && -d "${ANDROID_HOME:-}/ndk" ]]; then
+            NDK_PATH="$(ls -d "${ANDROID_HOME}/ndk/"* | sort -V | tail -n 1)"
+          fi
+          if [[ -z "${NDK_PATH}" || ! -d "${NDK_PATH}" ]]; then
+            echo "::error::Android NDK was not found on runner."
+            exit 1
+          fi
+          echo "Using Android NDK at: ${NDK_PATH}"
+          {
+            echo "ANDROID_NDK_HOME=${NDK_PATH}"
+            echo "ANDROID_NDK_ROOT=${NDK_PATH}"
+          } >> "$GITHUB_ENV"
+
+      - name: Stamp NBGV version into Rust workspace
+        shell: bash
+        env:
+          CARGO_VERSION: ${{ needs.version.outputs.cargo_version }}
+        run: |
+          python3 - <<'PY'
+          import os, re, pathlib
+          cargo_toml = pathlib.Path("quad-desk/Cargo.toml")
+          content = cargo_toml.read_text(encoding="utf-8")
+          ver = os.environ["CARGO_VERSION"]
+          updated, count = re.subn(
+              r'(\[workspace\.package\][^\[]*?version\s*=\s*")[^"]+(")',
+              rf'\g<1>{ver}\g<2>',
+              content,
+              count=1,
+              flags=re.S,
+          )
+          if count != 1:
+              raise SystemExit("Failed to update [workspace.package] version in quad-desk/Cargo.toml")
+          cargo_toml.write_text(updated, encoding="utf-8")
+          PY
+
+      - name: Run Quest client host-side unit tests
+        working-directory: quad-desk
+        run: cargo test -p quad-desk-client-quest
+
+      - name: Cross-compile Quest 3 OpenXR native library (openxr-static)
+        working-directory: quad-desk
+        run: |
+          cargo ndk -t arm64-v8a -o android/app/src/main/jniLibs build --release \
+            -p quad-desk-client-quest \
+            --no-default-features \
+            --features openxr-static
+
+      - name: Set up JDK 17 for Quest Gradle project
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle 8.11.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.11.1
+
+      - name: Configure APK signing (Secrets release keystore with debug fallback)
+        id: signing
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${ANDROID_KEYSTORE_BASE64}" && -n "${ANDROID_STORE_PASSWORD}" && -n "${ANDROID_KEY_PASSWORD}" ]]; then
+            KEYSTORE_FILE="${RUNNER_TEMP}/quest-release.jks"
+            printf '%s' "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > "${KEYSTORE_FILE}"
+            {
+              echo "KEYSTORE_PATH=${KEYSTORE_FILE}"
+              echo "STORE_PASSWORD=${ANDROID_STORE_PASSWORD}"
+              echo "KEY_PASSWORD=${ANDROID_KEY_PASSWORD}"
+              echo "KEY_ALIAS=${ANDROID_KEY_ALIAS:-upload}"
+            } >> "$GITHUB_ENV"
+            echo "mode=release" >> "$GITHUB_OUTPUT"
+            echo "suffix=" >> "$GITHUB_OUTPUT"
+            echo "Release keystore configured from GitHub Secrets."
+          else
+            echo "mode=debug" >> "$GITHUB_OUTPUT"
+            echo "suffix=-debug" >> "$GITHUB_OUTPUT"
+            echo "Release signing secrets not set — using debug signing fallback."
+          fi
+
+      - name: Assemble Quest 3 APK
+        working-directory: quad-desk/android
+        env:
+          SEM_VER_2: ${{ needs.version.outputs.sem_ver_2 }}
+          ANDROID_VERSION_CODE: ${{ needs.version.outputs.android_version_code }}
+        run: |
+          gradle :app:assembleRelease \
+            -PversionName="${SEM_VER_2}" \
+            -PversionCode="${ANDROID_VERSION_CODE}" \
+            --no-daemon
+
+      - name: Stage Quest 3 APK & SHA-256 checksum
+        shell: bash
+        env:
+          SEM_VER_2: ${{ needs.version.outputs.sem_ver_2 }}
+          SIGNING_MODE: ${{ steps.signing.outputs.mode }}
+          SIGNING_SUFFIX: ${{ steps.signing.outputs.suffix }}
+          ANDROID_VERSION_CODE: ${{ needs.version.outputs.android_version_code }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/quest-apk
+          SAFE_VER="${SEM_VER_2//+/-}"
+          APK_NAME="QuadDesk-Quest3-arm64-${SAFE_VER}${SIGNING_SUFFIX}.apk"
+          SRC_APK="quad-desk/android/app/build/outputs/apk/release/app-release.apk"
+          if [[ ! -f "${SRC_APK}" ]]; then
+            SRC_APK="$(find quad-desk/android/app/build/outputs/apk/release -name '*.apk' | head -n 1)"
+          fi
+          cp "${SRC_APK}" "dist/quest-apk/${APK_NAME}"
+          (cd dist/quest-apk && sha256sum "${APK_NAME}" > "${APK_NAME}.sha256")
+          HASH="$(cut -d ' ' -f 1 "dist/quest-apk/${APK_NAME}.sha256")"
+          SIZE_MB="$(du -m "dist/quest-apk/${APK_NAME}" | cut -f 1)"
+          {
+            echo "### Meta Quest 3 OpenXR APK Artifact"
+            echo "- **File:** \`${APK_NAME}\` (~${SIZE_MB} MB)"
+            echo "- **Version:** \`${SEM_VER_2}\` (versionCode \`${ANDROID_VERSION_CODE}\`)"
+            echo "- **OpenXR Loader:** \`openxr-static\`"
+            echo "- **Signing:** \`${SIGNING_MODE}\`"
+            echo "- **SHA-256:** \`${HASH}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Quest 3 APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: quest-apk
+          path: dist/quest-apk/*
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # Job 4: Build Root Android Compose Companion APK (app/)
+  # ---------------------------------------------------------------------------
+  build-android-app:
+    name: Build Android Companion APK
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Configure Android APK signing (Secrets release keystore with debug fallback)
+        id: signing
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${ANDROID_KEYSTORE_BASE64}" && -n "${ANDROID_STORE_PASSWORD}" && -n "${ANDROID_KEY_PASSWORD}" ]]; then
+            KEYSTORE_FILE="${RUNNER_TEMP}/my-upload-key.jks"
+            printf '%s' "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > "${KEYSTORE_FILE}"
+            {
+              echo "KEYSTORE_PATH=${KEYSTORE_FILE}"
+              echo "STORE_PASSWORD=${ANDROID_STORE_PASSWORD}"
+              echo "KEY_PASSWORD=${ANDROID_KEY_PASSWORD}"
+            } >> "$GITHUB_ENV"
+            echo "mode=release" >> "$GITHUB_OUTPUT"
+            echo "gradle_task=:app:assembleRelease" >> "$GITHUB_OUTPUT"
+            echo "apk_src=app/build/outputs/apk/release/app-release.apk" >> "$GITHUB_OUTPUT"
+            echo "suffix=" >> "$GITHUB_OUTPUT"
+            echo "Release keystore configured from GitHub Secrets (keyAlias: upload)."
+          else
+            if [[ -f "debug.keystore.base64" && ! -f "debug.keystore" ]]; then
+              base64 --decode debug.keystore.base64 > debug.keystore
+            fi
+            echo "mode=debug" >> "$GITHUB_OUTPUT"
+            echo "gradle_task=:app:assembleDebug" >> "$GITHUB_OUTPUT"
+            echo "apk_src=app/build/outputs/apk/debug/app-debug.apk" >> "$GITHUB_OUTPUT"
+            echo "suffix=-debug" >> "$GITHUB_OUTPUT"
+            echo "Release signing secrets not set — using debug signing fallback."
+          fi
+
+      - name: Assemble Android Companion APK
+        env:
+          SEM_VER_2: ${{ needs.version.outputs.sem_ver_2 }}
+          ANDROID_VERSION_CODE: ${{ needs.version.outputs.android_version_code }}
+          GRADLE_TASK: ${{ steps.signing.outputs.gradle_task }}
+        run: |
+          chmod +x gradlew
+          ./gradlew "${GRADLE_TASK}" \
+            -PversionName="${SEM_VER_2}" \
+            -PversionCode="${ANDROID_VERSION_CODE}" \
+            --no-daemon
+
+      - name: Stage Android Companion APK & SHA-256 checksum
+        shell: bash
+        env:
+          SEM_VER_2: ${{ needs.version.outputs.sem_ver_2 }}
+          ANDROID_VERSION_CODE: ${{ needs.version.outputs.android_version_code }}
+          SIGNING_MODE: ${{ steps.signing.outputs.mode }}
+          SIGNING_SUFFIX: ${{ steps.signing.outputs.suffix }}
+          APK_SRC: ${{ steps.signing.outputs.apk_src }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/android-app
+          SAFE_VER="${SEM_VER_2//+/-}"
+          APK_NAME="QuadDesk-Android-${SAFE_VER}${SIGNING_SUFFIX}.apk"
+          cp "${APK_SRC}" "dist/android-app/${APK_NAME}"
+          (cd dist/android-app && sha256sum "${APK_NAME}" > "${APK_NAME}.sha256")
+          HASH="$(cut -d ' ' -f 1 "dist/android-app/${APK_NAME}.sha256")"
+          SIZE_MB="$(du -m "dist/android-app/${APK_NAME}" | cut -f 1)"
+          {
+            echo "### Android Companion APK Artifact"
+            echo "- **File:** \`${APK_NAME}\` (~${SIZE_MB} MB)"
+            echo "- **Version:** \`${SEM_VER_2}\` (versionCode \`${ANDROID_VERSION_CODE}\`)"
+            echo "- **Signing:** \`${SIGNING_MODE}\`"
+            echo "- **SHA-256:** \`${HASH}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Android Companion APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-app
+          path: dist/android-app/*
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # Job 5: Publish GitHub Release (Draft on main push; Published on tags/manual)
+  # ---------------------------------------------------------------------------
+  publish-release:
+    name: Publish GitHub Release
+    needs:
+      - version
+      - build-host-windows
+      - build-quest-apk
+      - build-android-app
+    if: ${{ github.event_name != 'pull_request' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Consolidate SHA256SUMS.txt & generate release notes header
+        shell: bash
+        env:
+          SEM_VER_2: ${{ needs.version.outputs.sem_ver_2 }}
+          ANDROID_VERSION_CODE: ${{ needs.version.outputs.android_version_code }}
+          RELEASE_TAG: ${{ needs.version.outputs.release_tag }}
+          GIT_COMMIT_SHORT: ${{ needs.version.outputs.git_commit_short }}
+          IS_DRAFT: ${{ needs.version.outputs.is_draft }}
+        run: |
+          set -euo pipefail
+          cd release-assets
+          cat *.sha256 | sort -k2 > SHA256SUMS.txt
+          rm -f *.sha256
+
+          HOST_ZIP="$(ls QuadDesk-Host-Windows-x64-*.zip | head -n 1)"
+          QUEST_APK="$(ls QuadDesk-Quest3-arm64-*.apk | head -n 1)"
+          ANDROID_APK="$(ls QuadDesk-Android-*.apk | head -n 1)"
+
+          cat > ../release-body.md <<EOF
+          ## QuadDesk ${RELEASE_TAG}
+
+          Built with **Nerdbank.GitVersioning** (\`${SEM_VER_2}\`, Android \`versionCode ${ANDROID_VERSION_CODE}\`, commit \`${GIT_COMMIT_SHORT}\`).
+
+          ### Included Artifacts
+          | Target | File | Notes |
+          | :--- | :--- | :--- |
+          | **Windows 11 Host (x64)** | \`${HOST_ZIP}\` | Includes \`quad-desk-host.exe\`, MttVDD/USB-C PowerShell helpers, and setup docs |
+          | **Meta Quest 3 OpenXR** | \`${QUEST_APK}\` | Native \`arm64-v8a\` OpenXR build with static loader (\`openxr-static\`) |
+          | **Android Companion App** | \`${ANDROID_APK}\` | Jetpack Compose Android client |
+          | **Integrity Checksums** | \`SHA256SUMS.txt\` | SHA-256 verification hashes for all release files |
+
+          ### Quick Install
+          - **Windows 11 Host:** Extract \`${HOST_ZIP}\` and run \`.\quad-desk-host.exe serve --codec hevc --fps 60\`
+          - **Meta Quest 3:** Sideload via ADB with \`adb install -r ${QUEST_APK}\`
+          - **Android Device:** Install \`${ANDROID_APK}\` directly or via \`adb install -r ${ANDROID_APK}\`
+          EOF
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.version.outputs.release_tag }}
+          target_commitish: ${{ github.sha }}
+          name: QuadDesk ${{ needs.version.outputs.release_tag }}
+          draft: ${{ needs.version.outputs.is_draft == 'true' }}
+          prerelease: ${{ needs.version.outputs.is_prerelease == 'true' }}
+          generate_release_notes: true
+          body_path: release-body.md
+          files: release-assets/*

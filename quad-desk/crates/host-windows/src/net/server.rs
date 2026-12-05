@@ -12,14 +12,16 @@ use std::time::{Duration, Instant};
 
 use quad_desk_protocol::{
     build_default_arc_layout, handshake_monitors_from_topology, read_length_prefixed_body,
-    write_all_flush, CompactControlPacket, DiscoveryBeacon, DisplayTopologySnapshot, VideoCodec,
-    CONTROL_TCP_PORT, DISCOVERY_UDP_PORT, MEDIA_UDP_PORT,
+    write_all_flush, CompactControlPacket, DiscoveryBeacon, DisplayTopologySnapshot, PairStatus,
+    VideoCodec, CONTROL_TCP_PORT, DISCOVERY_UDP_PORT, MEDIA_UDP_PORT,
 };
 use tracing::{info, warn};
 
 use crate::clock::qpc_now_us;
 use crate::error::HostError;
+use crate::input::clipboard::OsClipboardBridge;
 use crate::input::injector::OsInputInjector;
+use crate::net::auth::{HostPairingManager, MAX_PAIR_ATTEMPTS_PER_CONN};
 
 /// Shared runtime state connecting the TCP control thread with the capture/encode/audio loops.
 pub struct HostSessionShared {
@@ -27,15 +29,21 @@ pub struct HostSessionShared {
     pub active_client_udp: Mutex<Option<SocketAddr>>,
     pub pending_idr_monitors: Mutex<Vec<u8>>,
     pub negotiated_codec: Mutex<VideoCodec>,
+    pub pairing: Arc<HostPairingManager>,
 }
 
 impl HostSessionShared {
-    pub fn new(initial_topology: DisplayTopologySnapshot, default_codec: VideoCodec) -> Self {
+    pub fn new(
+        initial_topology: DisplayTopologySnapshot,
+        default_codec: VideoCodec,
+        pairing: Arc<HostPairingManager>,
+    ) -> Self {
         Self {
             topology: Mutex::new(initial_topology),
             active_client_udp: Mutex::new(None),
             pending_idr_monitors: Mutex::new(Vec::new()),
             negotiated_codec: Mutex::new(default_codec),
+            pairing,
         }
     }
 
@@ -243,14 +251,74 @@ fn handle_client_connection(
     let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
 
     let mut injector = OsInputInjector::new();
+    let mut clipboard = OsClipboardBridge::new();
+    let mut last_clipboard_poll = Instant::now();
+
+    let require_pairing = shared.pairing.require_pairing();
+    let mut authenticated = !require_pairing;
+    let mut challenge_nonce = shared.pairing.generate_nonce();
+    let mut failed_pair_attempts: u8 = 0;
+    let mut pending_handshake: Option<(VideoCodec, u16)> = None;
+
+    let complete_handshake =
+        |stream: &mut TcpStream, codec: VideoCodec, client_udp_port: u16| {
+            let udp_port = if client_udp_port == 0 {
+                MEDIA_UDP_PORT
+            } else {
+                client_udp_port
+            };
+            if let Ok(mut target) = shared.active_client_udp.lock() {
+                *target = Some(SocketAddr::new(peer_ip, udp_port));
+            }
+            if let Ok(mut codec_guard) = shared.negotiated_codec.lock() {
+                *codec_guard = codec;
+            }
+
+            if let Ok(topo) = shared.topology.lock() {
+                if let Ok(mut idrs) = shared.pending_idr_monitors.lock() {
+                    for m in &topo.monitors {
+                        idrs.push(m.monitor_id);
+                    }
+                }
+                let monitors = handshake_monitors_from_topology(&topo);
+                let initial_layout = build_default_arc_layout(&monitors);
+                let resp = CompactControlPacket::HandshakeResponse {
+                    negotiated_codec: codec,
+                    audio_sample_rate_hz: 48_000,
+                    audio_channels: 2,
+                    monitors,
+                    initial_layout,
+                }
+                .encode_framed();
+                let _ = write_all_flush(stream, &resp);
+            }
+
+            info!(
+                peer_udp = %SocketAddr::new(peer_ip, udp_port),
+                codec = ?codec,
+                "Completed authenticated client handshake; streaming UDP media"
+            );
+        };
 
     while !stop_flag.load(Ordering::Acquire) {
         let body = match read_length_prefixed_body(&mut stream) {
-            Ok(b) => b,
+            Ok(Some(b)) => b,
+            Ok(None) => continue,
             Err(ref e)
                 if e.kind() == std::io::ErrorKind::WouldBlock
                     || e.kind() == std::io::ErrorKind::TimedOut =>
             {
+                // Poll local Windows 11 clipboard every 400 ms while authenticated
+                if authenticated && last_clipboard_poll.elapsed() >= Duration::from_millis(400) {
+                    last_clipboard_poll = Instant::now();
+                    if let Some((sequence, text)) = clipboard.poll_local_change() {
+                        let pkt = CompactControlPacket::ClipboardUpdate { sequence, text }
+                            .encode_framed();
+                        if write_all_flush(&mut stream, &pkt).is_err() {
+                            break;
+                        }
+                    }
+                }
                 continue;
             }
             Err(_) => break,
@@ -266,43 +334,70 @@ fn handle_client_connection(
                 client_udp_port,
                 ..
             } => {
-                let udp_port = if client_udp_port == 0 {
-                    MEDIA_UDP_PORT
+                if authenticated {
+                    complete_handshake(&mut stream, preferred_codec, client_udp_port);
                 } else {
-                    client_udp_port
-                };
-                if let Ok(mut target) = shared.active_client_udp.lock() {
-                    *target = Some(SocketAddr::new(peer_ip, udp_port));
-                }
-                if let Ok(mut codec_guard) = shared.negotiated_codec.lock() {
-                    *codec_guard = preferred_codec;
-                }
-
-                if let Ok(topo) = shared.topology.lock() {
-                    // Request initial IDR keyframes for all active monitors
-                    if let Ok(mut idrs) = shared.pending_idr_monitors.lock() {
-                        for m in &topo.monitors {
-                            idrs.push(m.monitor_id);
-                        }
-                    }
-                    let monitors = handshake_monitors_from_topology(&topo);
-                    let initial_layout = build_default_arc_layout(&monitors);
-                    let resp = CompactControlPacket::HandshakeResponse {
-                        negotiated_codec: preferred_codec,
-                        audio_sample_rate_hz: 48_000,
-                        audio_channels: 2,
-                        monitors,
-                        initial_layout,
+                    pending_handshake = Some((preferred_codec, client_udp_port));
+                    challenge_nonce = shared.pairing.generate_nonce();
+                    let challenge = CompactControlPacket::PairChallenge {
+                        nonce: challenge_nonce,
+                        requires_pin: true,
+                        host_id: shared.pairing.host_id().to_string(),
                     }
                     .encode_framed();
-                    let _ = write_all_flush(&mut stream, &resp);
+                    let _ = write_all_flush(&mut stream, &challenge);
+                    info!(
+                        peer = %peer_ip,
+                        "Issued HMAC-SHA256 pairing challenge to connecting client"
+                    );
+                }
+            }
+
+            CompactControlPacket::PairAuth {
+                client_id,
+                hmac_proof,
+            } => {
+                if failed_pair_attempts >= MAX_PAIR_ATTEMPTS_PER_CONN {
+                    let locked = CompactControlPacket::PairResult {
+                        status: PairStatus::LockedOut,
+                        issued_token: None,
+                        message: "Too many failed PIN attempts; reconnect to retry".to_string(),
+                    }
+                    .encode_framed();
+                    let _ = write_all_flush(&mut stream, &locked);
+                    break;
                 }
 
-                info!(
-                    peer_udp = %SocketAddr::new(peer_ip, udp_port),
-                    codec = ?preferred_codec,
-                    "Completed client handshake; streaming UDP media"
-                );
+                let outcome = shared
+                    .pairing
+                    .verify_auth(&challenge_nonce, &client_id, &hmac_proof);
+                let result_pkt = CompactControlPacket::PairResult {
+                    status: outcome.status,
+                    issued_token: outcome.issued_token,
+                    message: outcome.message.clone(),
+                }
+                .encode_framed();
+                let _ = write_all_flush(&mut stream, &result_pkt);
+
+                if outcome.status == PairStatus::Ok {
+                    authenticated = true;
+                    info!(
+                        peer = %peer_ip,
+                        client_id = %client_id,
+                        "Client passed HMAC-SHA256 pairing verification"
+                    );
+                    if let Some((codec, udp_port)) = pending_handshake.take() {
+                        complete_handshake(&mut stream, codec, udp_port);
+                    }
+                } else {
+                    failed_pair_attempts = failed_pair_attempts.saturating_add(1);
+                    warn!(
+                        peer = %peer_ip,
+                        client_id = %client_id,
+                        attempts = failed_pair_attempts,
+                        "Rejected unauthenticated pairing attempt"
+                    );
+                }
             }
 
             CompactControlPacket::PointerEvent {
@@ -312,6 +407,10 @@ fn handle_client_connection(
                 buttons_mask,
                 scroll_delta_y,
             } => {
+                if !authenticated {
+                    warn!(peer = %peer_ip, "Blocked unauthenticated PointerEvent");
+                    continue;
+                }
                 if let Ok(topo) = shared.topology.lock() {
                     if let Err(e) = injector.inject_pointer_event(
                         &topo,
@@ -331,14 +430,32 @@ fn handle_client_connection(
                 is_down,
                 modifiers_mask,
             } => {
+                if !authenticated {
+                    warn!(peer = %peer_ip, "Blocked unauthenticated KeyEvent");
+                    continue;
+                }
                 if let Err(e) = injector.inject_key_event(key_code, is_down, modifiers_mask) {
                     warn!("SendInput keyboard injection failed: {e}");
                 }
             }
 
+            CompactControlPacket::ClipboardUpdate { text, .. } => {
+                if !authenticated {
+                    warn!(peer = %peer_ip, "Blocked unauthenticated ClipboardUpdate");
+                    continue;
+                }
+                if let Err(e) = clipboard.apply_remote_text(&text) {
+                    warn!("Failed to apply remote clipboard text: {e}");
+                } else {
+                    info!(bytes = text.len(), "Synced remote clipboard to Windows 11");
+                }
+            }
+
             CompactControlPacket::RequestKeyframe { monitor_id } => {
-                if let Ok(mut idrs) = shared.pending_idr_monitors.lock() {
-                    idrs.push(monitor_id);
+                if authenticated {
+                    if let Ok(mut idrs) = shared.pending_idr_monitors.lock() {
+                        idrs.push(monitor_id);
+                    }
                 }
             }
 
@@ -353,7 +470,10 @@ fn handle_client_connection(
                 let _ = write_all_flush(&mut stream, &pong);
             }
 
-            CompactControlPacket::HandshakeResponse { .. } | CompactControlPacket::Pong { .. } => {}
+            CompactControlPacket::HandshakeResponse { .. }
+            | CompactControlPacket::Pong { .. }
+            | CompactControlPacket::PairChallenge { .. }
+            | CompactControlPacket::PairResult { .. } => {}
         }
     }
 

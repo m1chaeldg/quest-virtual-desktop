@@ -1,6 +1,9 @@
 package com.example.quaddesk.ui
 
 import android.app.Application
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.view.Surface
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -21,11 +24,17 @@ import com.example.quaddesk.protocol.MonitorDescriptor
 import com.example.quaddesk.protocol.ProtocolConstants
 import com.example.quaddesk.protocol.SavedHostProfile
 import com.example.quaddesk.protocol.SpatialMonitorPose
+import com.example.BuildConfig
 import com.example.quaddesk.protocol.VideoCodec
+import com.example.quaddesk.update.GitHubReleaseUpdater
+import com.example.quaddesk.update.UpdateChannel
+import com.example.quaddesk.update.UpdateCheckState
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -37,6 +46,12 @@ data class PointerOverlayState(
     val active: Boolean = false,
 )
 
+data class ClipboardSyncState(
+    val lastSyncedText: String = "",
+    val directionLabel: String = "",
+    val updatedAtMs: Long = 0L,
+)
+
 enum class DeskArcPreset(val label: String, val monitorCount: Int) {
     SINGLE("Single 16:9", 1),
     DUAL("Dual Arc", 2),
@@ -46,7 +61,9 @@ enum class DeskArcPreset(val label: String, val monitorCount: Int) {
 
 class QuadDeskViewModel(application: Application) : AndroidViewModel(application) {
 
+    private val appContext: Context = application.applicationContext
     private val prefsRepo = QuadDeskPreferencesRepository(application)
+    private val releaseUpdater = GitHubReleaseUpdater()
     val decoderPool = MultiMonitorDecoderPool()
 
     private val discoveryClient = HostDiscoveryClient(application, viewModelScope)
@@ -78,11 +95,23 @@ class QuadDeskViewModel(application: Application) : AndroidViewModel(application
     private val _pointerOverlay = MutableStateFlow(PointerOverlayState())
     val pointerOverlay: StateFlow<PointerOverlayState> = _pointerOverlay.asStateFlow()
 
+    private val _clipboardSync = MutableStateFlow(ClipboardSyncState())
+    val clipboardSync: StateFlow<ClipboardSyncState> = _clipboardSync.asStateFlow()
+
     private val _audioMuted = MutableStateFlow(false)
     val audioMuted: StateFlow<Boolean> = _audioMuted.asStateFlow()
 
     private val _statusBanner = MutableStateFlow<String?>(null)
     val statusBanner: StateFlow<String?> = _statusBanner.asStateFlow()
+
+    private val _updateCheckState = MutableStateFlow<UpdateCheckState>(UpdateCheckState.Idle)
+    val updateCheckState: StateFlow<UpdateCheckState> = _updateCheckState.asStateFlow()
+
+    private var activeConnectMeta: Triple<Int, Int, VideoCodec> = Triple(
+        ProtocolConstants.CONTROL_TCP_PORT,
+        ProtocolConstants.MEDIA_UDP_PORT,
+        VideoCodec.HEVC,
+    )
 
     val connectionState: StateFlow<ConnectionState>
     val telemetry: StateFlow<SessionTelemetry>
@@ -94,6 +123,24 @@ class QuadDeskViewModel(application: Application) : AndroidViewModel(application
             onAudioPacket = { tsUs, opusBytes ->
                 if (::audioEngine.isInitialized) {
                     audioEngine.enqueueOpusPacket(tsUs, opusBytes)
+                }
+            },
+            onClipboardReceived = { remoteText ->
+                viewModelScope.launch(Dispatchers.Main) {
+                    applyRemoteClipboard(remoteText)
+                }
+            },
+            onPairingTokenIssued = { hostIp, hostId, tokenHex ->
+                val (ctrlPort, mediaPort, codec) = activeConnectMeta
+                viewModelScope.launch {
+                    prefsRepo.savePairingToken(
+                        hostIp = hostIp,
+                        hostName = hostId,
+                        controlPort = ctrlPort,
+                        mediaPort = mediaPort,
+                        codec = codec,
+                        tokenHex = tokenHex,
+                    )
                 }
             },
         )
@@ -114,9 +161,17 @@ class QuadDeskViewModel(application: Application) : AndroidViewModel(application
                     is ConnectionState.Connected -> {
                         val sizeMap = state.monitors.associate { it.monitorId to (it.width to it.height) }
                         decoderPool.configureMonitors(state.negotiatedCodec, sizeMap)
-                        syncPosesForMonitors(state.monitors)
+                        restoreOrSyncPosesForHost(state.hostIp, state.monitors)
                         audioEngine.start(sampleRateHz = 48_000, channelCount = 2)
-                        _statusBanner.value = "Connected to ${state.hostIp} (${state.negotiatedCodec.displayName})"
+                        val transportLabel = if (state.isUsbTunnel) "USB-C" else "LAN"
+                        val trustLabel = if (state.isAuthenticated) "Paired" else "Open"
+                        _statusBanner.value =
+                            "Connected to ${state.hostId} ($transportLabel • $trustLabel • ${state.negotiatedCodec.displayName})"
+                    }
+
+                    is ConnectionState.AwaitingPin -> {
+                        _statusBanner.value = state.errorMessage
+                            ?: "Enter the 6-digit Pairing PIN shown on ${state.hostId}"
                     }
 
                     is ConnectionState.Disconnected -> {
@@ -132,6 +187,19 @@ class QuadDeskViewModel(application: Application) : AndroidViewModel(application
                         _statusBanner.value = "Opening TCP :${state.controlPort} to ${state.hostIp}…"
                     }
                 }
+            }
+        }
+
+        // Background startup update check when enabled and repository is configured
+        viewModelScope.launch {
+            val initialPrefs = prefsRepo.preferencesFlow.first()
+            if (initialPrefs.autoCheckUpdates && initialPrefs.updateRepoSlug.isNotBlank()) {
+                runUpdateCheck(
+                    repoSlug = initialPrefs.updateRepoSlug,
+                    channel = initialPrefs.updateChannel,
+                    token = initialPrefs.githubAuthToken,
+                    notifyOnAvailable = true,
+                )
             }
         }
     }
@@ -158,16 +226,55 @@ class QuadDeskViewModel(application: Application) : AndroidViewModel(application
         controlPort: Int = ProtocolConstants.CONTROL_TCP_PORT,
         mediaPort: Int = ProtocolConstants.MEDIA_UDP_PORT,
         codec: VideoCodec = preferences.value.preferredCodec,
+        forcePinPrompt: Boolean = false,
     ) {
+        val cleanIp = hostIp.trim()
+        activeConnectMeta = Triple(controlPort, mediaPort, codec)
         viewModelScope.launch {
-            prefsRepo.saveLastConnection(hostIp.trim(), controlPort, mediaPort, codec)
+            prefsRepo.saveLastConnection(cleanIp, controlPort, mediaPort, codec)
+            val clientId = prefsRepo.getOrCreateClientDeviceId()
+            val savedToken = if (forcePinPrompt) {
+                null
+            } else {
+                preferences.value.savedHosts
+                    .firstOrNull { it.ipAddress == cleanIp }
+                    ?.pairingTokenHex
+                    ?.takeIf { it.length == 64 }
+            }
+            sessionClient.connect(
+                hostIp = cleanIp,
+                controlPort = controlPort,
+                mediaPort = mediaPort,
+                preferredCodec = codec,
+                clientId = clientId,
+                savedPairingTokenHex = savedToken,
+            )
         }
-        sessionClient.connect(
-            hostIp = hostIp.trim(),
-            controlPort = controlPort,
-            mediaPort = mediaPort,
-            preferredCodec = codec,
+    }
+
+    fun connectViaUsbC() {
+        connectToHost(
+            hostIp = ProtocolConstants.USB_LOOPBACK_IP,
+            controlPort = ProtocolConstants.CONTROL_TCP_PORT,
+            mediaPort = ProtocolConstants.MEDIA_UDP_PORT,
+            codec = preferences.value.preferredCodec,
         )
+    }
+
+    fun submitPairingPin(pin: String) {
+        val digits = pin.filter { it.isDigit() }
+        if (digits.length != 6) {
+            _statusBanner.value = "Enter all 6 digits displayed on the Windows 11 host."
+            return
+        }
+        sessionClient.submitPairingPin(digits)
+    }
+
+    fun forgetPairingForHost(ipAddress: String) {
+        viewModelScope.launch {
+            prefsRepo.clearPairingToken(ipAddress)
+            _statusBanner.value = "Cleared saved pairing token for $ipAddress"
+        }
     }
 
     fun disconnect() {
@@ -222,6 +329,43 @@ class QuadDeskViewModel(application: Application) : AndroidViewModel(application
         _selectedMonitorId.value = 0
     }
 
+    fun recenterArc() {
+        val activeIds = _monitorPoses.value.keys.sorted().ifEmpty { listOf(0) }
+        val defaults = buildDefaultPoses(
+            count = activeIds.size.coerceIn(1, 4),
+            distanceMeters = 1.30f,
+            widthMeters = 1.20f,
+            mode = preferences.value.globalProjectionMode,
+        )
+        val recentered = activeIds.mapIndexed { idx, monId ->
+            val template = defaults[idx] ?: SpatialMonitorPose(monId)
+            val updated = template.copy(monitorId = monId)
+            sessionClient.sendLayoutUpdate(updated)
+            monId to updated
+        }.toMap()
+        _monitorPoses.value = recentered
+        _statusBanner.value = "Recentered ${recentered.size}-monitor arc"
+    }
+
+    fun saveCurrentHostLayout() {
+        val hostKey = (connectionState.value as? ConnectionState.Connected)?.hostIp
+            ?: preferences.value.lastHostIp.ifBlank { "default-desk" }
+        val poses = _monitorPoses.value.values.sortedBy { it.monitorId }
+        viewModelScope.launch {
+            prefsRepo.saveHostLayout(hostKey, poses)
+            _statusBanner.value = "Saved ${poses.size}-monitor layout for $hostKey"
+        }
+    }
+
+    fun resetCurrentHostLayout() {
+        val hostKey = (connectionState.value as? ConnectionState.Connected)?.hostIp
+            ?: preferences.value.lastHostIp.ifBlank { "default-desk" }
+        viewModelScope.launch {
+            prefsRepo.clearHostLayout(hostKey)
+        }
+        recenterArc()
+    }
+
     fun updateMonitorPose(monitorId: Int, transform: (SpatialMonitorPose) -> SpatialMonitorPose) {
         _monitorPoses.update { map ->
             val existing = map[monitorId] ?: SpatialMonitorPose(monitorId)
@@ -241,6 +385,43 @@ class QuadDeskViewModel(application: Application) : AndroidViewModel(application
             }
             pose.copy(projectionMode = next)
         }
+    }
+
+    fun pushClipboardToHost() {
+        val cm = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        val text = cm?.primaryClip?.getItemAt(0)?.coerceToText(appContext)?.toString().orEmpty()
+        if (text.isBlank()) {
+            _statusBanner.value = "Android clipboard is empty."
+            return
+        }
+        if (connectionState.value !is ConnectionState.Connected) {
+            _statusBanner.value = "Connect to a Windows 11 host before syncing clipboard."
+            return
+        }
+        sessionClient.sendClipboardUpdate(text)
+        _clipboardSync.value = ClipboardSyncState(
+            lastSyncedText = text,
+            directionLabel = "Sent to PC",
+            updatedAtMs = System.currentTimeMillis(),
+        )
+        _statusBanner.value = "Pushed ${text.length} chars to Windows 11 clipboard"
+    }
+
+    fun copyCommandToClipboard(label: String, command: String) {
+        val cm = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        cm?.setPrimaryClip(ClipData.newPlainText(label, command))
+        _statusBanner.value = "Copied $label to clipboard"
+    }
+
+    private fun applyRemoteClipboard(text: String) {
+        val cm = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        cm?.setPrimaryClip(ClipData.newPlainText("QuadDesk Host Clipboard", text))
+        _clipboardSync.value = ClipboardSyncState(
+            lastSyncedText = text,
+            directionLabel = "From Windows 11",
+            updatedAtMs = System.currentTimeMillis(),
+        )
+        _statusBanner.value = "Synced ${text.length} chars from Windows 11 clipboard"
     }
 
     fun onMonitorSurfaceAvailable(monitorId: Int, surface: Surface, width: Int, height: Int) {
@@ -322,6 +503,73 @@ class QuadDeskViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun selectUpdateChannel(channel: UpdateChannel) {
+        viewModelScope.launch {
+            prefsRepo.setUpdateChannel(channel)
+            val currentPrefs = preferences.value
+            if (currentPrefs.updateRepoSlug.isNotBlank()) {
+                runUpdateCheck(
+                    repoSlug = currentPrefs.updateRepoSlug,
+                    channel = channel,
+                    token = currentPrefs.githubAuthToken,
+                    notifyOnAvailable = false,
+                )
+            } else {
+                _updateCheckState.value = UpdateCheckState.NeedsRepository(channel)
+            }
+        }
+    }
+
+    fun toggleAutoCheckUpdates(enabled: Boolean) {
+        viewModelScope.launch {
+            prefsRepo.setAutoCheckUpdates(enabled)
+        }
+    }
+
+    fun saveUpdateConfigAndCheck(repoSlug: String, token: String) {
+        viewModelScope.launch {
+            prefsRepo.saveUpdateConfig(repoSlug, token)
+            runUpdateCheck(
+                repoSlug = repoSlug,
+                channel = preferences.value.updateChannel,
+                token = token,
+                notifyOnAvailable = true,
+            )
+        }
+    }
+
+    fun checkForUpdatesNow() {
+        viewModelScope.launch {
+            val currentPrefs = preferences.value
+            runUpdateCheck(
+                repoSlug = currentPrefs.updateRepoSlug,
+                channel = currentPrefs.updateChannel,
+                token = currentPrefs.githubAuthToken,
+                notifyOnAvailable = true,
+            )
+        }
+    }
+
+    private suspend fun runUpdateCheck(
+        repoSlug: String,
+        channel: UpdateChannel,
+        token: String,
+        notifyOnAvailable: Boolean,
+    ) {
+        _updateCheckState.value = UpdateCheckState.Checking
+        val result = releaseUpdater.checkForUpdates(
+            repoSlug = repoSlug,
+            channel = channel,
+            currentVersion = BuildConfig.VERSION_NAME,
+            authToken = token,
+        )
+        _updateCheckState.value = result
+        if (notifyOnAvailable && result is UpdateCheckState.UpdateAvailable) {
+            _statusBanner.value =
+                "Update available (${result.latestRelease.channelBadge}): ${result.latestRelease.tagName}"
+        }
+    }
+
     fun showMessage(message: String) {
         _statusBanner.value = message
     }
@@ -330,12 +578,20 @@ class QuadDeskViewModel(application: Application) : AndroidViewModel(application
         _statusBanner.value = null
     }
 
-    private fun syncPosesForMonitors(monitors: List<MonitorDescriptor>) {
+    private fun restoreOrSyncPosesForHost(hostIp: String, monitors: List<MonitorDescriptor>) {
+        val savedList = preferences.value.savedHostLayouts[hostIp].orEmpty()
+        val savedById = savedList.associateBy { it.monitorId }
         val existing = _monitorPoses.value
         val defaults = buildDefaultPoses(monitors.size.coerceIn(1, 4))
-        _monitorPoses.value = monitors.associate { m ->
-            m.monitorId to (existing[m.monitorId] ?: defaults[m.monitorId] ?: SpatialMonitorPose(m.monitorId))
+        val merged = monitors.associate { m ->
+            val pose = savedById[m.monitorId]
+                ?: existing[m.monitorId]
+                ?: defaults[m.monitorId]
+                ?: SpatialMonitorPose(m.monitorId)
+            m.monitorId to pose
         }
+        _monitorPoses.value = merged
+        merged.values.forEach { sessionClient.sendLayoutUpdate(it) }
     }
 
     private fun buildDefaultPoses(

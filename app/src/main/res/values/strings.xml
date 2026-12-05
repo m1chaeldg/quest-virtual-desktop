@@ -33,4 +33,41 @@
     <string name="passthrough_backdrop">MR Passthrough Grid</string>
     <string name="telemetry_hud_toggle">Telemetry HUD</string>
     <string name="keyboard_input_hint">Type to inject Win32 SendInput keystrokes…</string>
+
+    <string name="pin_dialog_title">Pair With Windows 11 Host</string>
+    <string name="pin_dialog_subtitle">Enter the 6-digit Pairing PIN shown in the Windows 11 host console to authorize streaming and SendInput control.</string>
+    <string name="pin_input_label">6-Digit Pairing PIN</string>
+    <string name="action_verify_pin">Verify &amp; Pair</string>
+    <string name="action_cancel_pairing">Cancel</string>
+    <string name="badge_paired">Paired</string>
+    <string name="badge_pin_required">PIN Required</string>
+
+    <string name="usbc_card_title">USB-C Wired Tunnel Mode</string>
+    <string name="usbc_card_body">Bypass congested Wi-Fi by running start-usbc-tunnel.ps1 on Windows 11, then connect directly to 127.0.0.1:9941.</string>
+    <string name="action_connect_usbc">Connect USB-C</string>
+
+    <string name="action_save_layout">Save Layout</string>
+    <string name="action_recenter_arc">Recenter</string>
+    <string name="action_reset_layout">Reset</string>
+    <string name="clipboard_sync_title">Bidirectional Clipboard Sync</string>
+    <string name="action_push_clipboard">Push Clipboard to PC</string>
+    <string name="clipboard_empty_hint">Copy on Windows 11 or tap Push to sync UTF-8 text over TCP :9941.</string>
+
+    <string name="setup_checklist_title">Windows 11 + Quest 3 Readiness Checklist</string>
+    <string name="action_copy_command">Copy</string>
+
+    <string name="updates_sheet_title">Auto-Update &amp; Channels</string>
+    <string name="updates_sheet_subtitle">Track GitHub Releases built with Nerdbank.GitVersioning</string>
+    <string name="updates_channel_section">Release Channel</string>
+    <string name="updates_auto_check_title">Check Automatically on Launch</string>
+    <string name="updates_auto_check_subtitle">Query GitHub Releases in the background when QuadDesk opens</string>
+    <string name="updates_repo_label">GitHub Repository (owner/repo)</string>
+    <string name="updates_token_label">GitHub Token (Required for Draft / Private)</string>
+    <string name="updates_action_check">Check for Updates</string>
+    <string name="updates_action_open_release">Open Release in Browser</string>
+    <string name="updates_action_download_android">Android APK</string>
+    <string name="updates_action_download_quest">Quest 3 APK</string>
+    <string name="updates_action_download_host">Windows Host ZIP</string>
+    <string name="updates_compliant_note">Downloads open in your system browser so you stay in control of package installation.</string>
+    <string name="updates_cd_toolbar">App updates and release channels</string>
 </resources>

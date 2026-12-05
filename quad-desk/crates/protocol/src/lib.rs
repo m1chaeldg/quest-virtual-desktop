@@ -8,6 +8,7 @@
 //! - **Video & Audio Streams (UDP port `9942`):** MTU-safe (`<= 1200` bytes payload) fragments
 //!   prefixed by the exact 20-byte packed `MediaPacketHeader`
 
+pub mod auth;
 pub mod control;
 pub mod discovery;
 pub mod media;
@@ -15,9 +16,14 @@ pub mod media;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub use crate::auth::{
+    compute_pin_proof, compute_token_proof, constant_time_eq_32, from_hex, hmac_sha256, sha256,
+    to_hex, HMAC_SHA256_BYTES, PAIR_NONCE_BYTES, PAIR_TOKEN_BYTES,
+};
 pub use crate::control::{
     build_default_arc_layout, handshake_monitors_from_topology, read_length_prefixed_body,
-    write_all_flush, CompactControlPacket, ControlMessage, HandshakeMonitorInfo,
+    write_all_flush, CompactControlPacket, ControlMessage, HandshakeMonitorInfo, PairStatus,
+    MAX_CLIPBOARD_BYTES,
 };
 pub use crate::discovery::{DiscoveryBeacon, MDNS_SERVICE_TYPE};
 pub use crate::media::{

@@ -25,6 +25,7 @@ use crate::display::topology::enumerate_display_topology;
 use crate::display::watcher::DisplayChangeWatcher;
 use crate::encode::pipeline::EncodePipelineManager;
 use crate::error::HostError;
+use crate::net::auth::HostPairingManager;
 use crate::net::server::{HostNetworkServer, HostSessionShared};
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
@@ -42,9 +43,27 @@ impl From<CodecArg> for VideoCodec {
     }
 }
 
+#[derive(Copy, Clone, Debug, ValueEnum)]
+enum UpdateChannelArg {
+    Stable,
+    Prerelease,
+    Draft,
+}
+
+impl UpdateChannelArg {
+    fn as_str(self) -> &'static str {
+        match self {
+            UpdateChannelArg::Stable => "stable",
+            UpdateChannelArg::Prerelease => "prerelease",
+            UpdateChannelArg::Draft => "draft",
+        }
+    }
+}
+
 #[derive(Parser, Debug)]
 #[command(
     name = "quad-desk-host",
+    version,
     about = "QuadDesk Windows 11 Host Daemon — MttVDD + Zero-Copy DXGI Capture + ASIC Encode + WASAPI Opus"
 )]
 struct Cli {
@@ -85,6 +104,14 @@ enum Commands {
         /// Disable WASAPI audio capture (video-only zero-copy pipeline mode).
         #[arg(long, default_value_t = false)]
         no_audio: bool,
+
+        /// Optional fixed 6-digit pairing PIN (auto-generated randomly when omitted).
+        #[arg(long)]
+        pin: Option<String>,
+
+        /// Opt-in flag to disable PIN pairing on trusted private lab networks.
+        #[arg(long, default_value_t = false)]
+        open_lan: bool,
     },
 
     /// Enumerate all active Windows 11 IDXGIOutput monitors and virtual screen bounding rectangles.
@@ -179,6 +206,29 @@ enum Commands {
         #[arg(long)]
         output: Option<PathBuf>,
     },
+
+    /// Check for or apply updates from GitHub Releases using stable, prerelease, or draft channel.
+    Update {
+        /// GitHub repository in owner/repo format (e.g. myorg/quaddesk).
+        #[arg(long)]
+        repo: String,
+
+        /// Release channel to track: stable, prerelease, or draft.
+        #[arg(long, value_enum, default_value_t = UpdateChannelArg::Stable)]
+        channel: UpdateChannelArg,
+
+        /// Optional GitHub token (required for draft or private releases; falls back to GITHUB_TOKEN env var).
+        #[arg(long)]
+        token: Option<String>,
+
+        /// Only check whether a newer release is available without modifying local files.
+        #[arg(long, default_value_t = false)]
+        check_only: bool,
+
+        /// Force re-install even when already running the latest version on the selected channel.
+        #[arg(long, default_value_t = false)]
+        force: bool,
+    },
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -200,6 +250,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             audio_frame_ms,
             monitor,
             no_audio,
+            pin,
+            open_lan,
         } => {
             run_full_host_daemon(
                 codec.into(),
@@ -213,6 +265,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 },
                 monitor,
                 !no_audio,
+                pin,
+                !open_lan,
             )?;
         }
 
@@ -299,8 +353,74 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
+
+        Commands::Update {
+            repo,
+            channel,
+            token,
+            check_only,
+            force,
+        } => {
+            run_host_updater(&repo, channel, token, check_only, force)?;
+        }
     }
 
+    Ok(())
+}
+
+fn run_host_updater(
+    repo: &str,
+    channel: UpdateChannelArg,
+    token: Option<String>,
+    check_only: bool,
+    force: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let exe_path = std::env::current_exe()?;
+    let install_dir = exe_path
+        .parent()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    let candidates = [
+        install_dir.join("scripts").join("update-host.ps1"),
+        PathBuf::from("scripts").join("update-host.ps1"),
+        PathBuf::from("quad-desk").join("scripts").join("update-host.ps1"),
+    ];
+    let script_path = candidates.into_iter().find(|p| p.exists()).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "update-host.ps1 not found next to quad-desk-host.exe or in scripts/",
+        )
+    })?;
+
+    let resolved_token = token.or_else(|| std::env::var("GITHUB_TOKEN").ok());
+    let mut cmd = std::process::Command::new("powershell");
+    cmd.arg("-NoProfile")
+        .arg("-ExecutionPolicy")
+        .arg("Bypass")
+        .arg("-File")
+        .arg(&script_path)
+        .arg("-Repo")
+        .arg(repo)
+        .arg("-Channel")
+        .arg(channel.as_str())
+        .arg("-InstallDir")
+        .arg(&install_dir);
+
+    if let Some(t) = resolved_token.filter(|s| !s.trim().is_empty()) {
+        cmd.arg("-Token").arg(t);
+    }
+    if check_only {
+        cmd.arg("-CheckOnly");
+    }
+    if force {
+        cmd.arg("-Force");
+    }
+
+    let status = cmd.status()?;
+    if !status.success() {
+        return Err(format!("Host updater exited with status {status}").into());
+    }
     Ok(())
 }
 
@@ -608,12 +728,29 @@ fn run_full_host_daemon(
     audio_frame_duration: OpusFrameDurationMs,
     only_monitor: Option<u8>,
     enable_audio: bool,
+    custom_pin: Option<String>,
+    require_pairing: bool,
 ) -> Result<(), HostError> {
     let initial_raw = enumerate_display_topology(1)?;
     let initial = filter_topology_for_monitor(&initial_raw, only_monitor);
     log_topology_snapshot(&initial);
 
-    let shared = Arc::new(HostSessionShared::new(initial.clone(), codec));
+    let pairing = Arc::new(HostPairingManager::new(
+        hostname.clone(),
+        require_pairing,
+        custom_pin,
+    ));
+    if pairing.require_pairing() {
+        info!(
+            pairing_pin = %pairing.active_pin(),
+            trusted_devices = pairing.trusted_client_count(),
+            "PIN Pairing ACTIVE — enter this 6-digit PIN on Quest 3 / Android to pair"
+        );
+    } else {
+        warn!("Open LAN mode enabled (--open-lan); PIN authentication is bypassed");
+    }
+
+    let shared = Arc::new(HostSessionShared::new(initial.clone(), codec, pairing));
     let mut net_server = HostNetworkServer::start(hostname, Arc::clone(&shared))?;
 
     let (_watcher, topo_rx) = DisplayChangeWatcher::spawn(initial_raw)?;

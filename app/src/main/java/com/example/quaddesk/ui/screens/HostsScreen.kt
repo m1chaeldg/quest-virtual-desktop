@@ -29,8 +29,11 @@ import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.DesktopWindows
 import androidx.compose.material.icons.outlined.Lan
 import androidx.compose.material.icons.outlined.LinkOff
+import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.Radar
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Usb
+import androidx.compose.material.icons.outlined.VerifiedUser
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CastConnected
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -83,9 +86,11 @@ fun HostsScreen(
     isScanningLan: Boolean,
     localNetwork: LocalNetworkInfo,
     onConnect: (ip: String, controlPort: Int, mediaPort: Int, codec: VideoCodec) -> Unit,
+    onConnectUsbC: () -> Unit,
     onDisconnect: () -> Unit,
     onSaveHost: (name: String, ip: String, controlPort: Int, mediaPort: Int, codec: VideoCodec) -> Unit,
     onDeleteSavedHost: (ip: String) -> Unit,
+    onForgetPairing: (ip: String) -> Unit,
     onToggleScan: () -> Unit,
     onProbeLan: () -> Unit,
     onOpenSpatialDesk: () -> Unit,
@@ -185,8 +190,10 @@ fun HostsScreen(
                 }
             } else {
                 items(discoveredHosts, key = { "disc_${it.ipAddress}" }) { host ->
+                    val isPaired = preferences.savedHosts.any { it.ipAddress == host.ipAddress && it.isPaired }
                     DiscoveredHostCard(
                         host = host,
+                        isPaired = isPaired,
                         isConnectedToThis = (connectionState as? ConnectionState.Connected)?.hostIp == host.ipAddress,
                         onConnect = {
                             hostIpInput = host.ipAddress
@@ -201,6 +208,13 @@ fun HostsScreen(
                         },
                     )
                 }
+            }
+
+            item(key = "usbc_quick_connect") {
+                UsbCQuickConnectCard(
+                    isConnecting = connectionState is ConnectionState.Connecting,
+                    onConnectUsbC = onConnectUsbC,
+                )
             }
 
             item(key = "manual_connect_card") {
@@ -240,6 +254,7 @@ fun HostsScreen(
                 items(preferences.savedHosts, key = { "saved_${it.ipAddress}" }) { saved ->
                     SavedHostCard(
                         profile = saved,
+                        hasSavedLayout = preferences.savedHostLayouts.containsKey(saved.ipAddress),
                         onConnect = {
                             hostIpInput = saved.ipAddress
                             controlPortInput = saved.controlPort.toString()
@@ -247,6 +262,7 @@ fun HostsScreen(
                             selectedCodec = saved.preferredCodec
                             onConnect(saved.ipAddress, saved.controlPort, saved.mediaPort, saved.preferredCodec)
                         },
+                        onForgetPairing = { onForgetPairing(saved.ipAddress) },
                         onDelete = { onDeleteSavedHost(saved.ipAddress) },
                     )
                 }
@@ -396,7 +412,11 @@ private fun SpatialHeroCard(
 @Composable
 private fun StatusBadgePill(connectionState: ConnectionState) {
     val (label, dotColor) = when (connectionState) {
-        is ConnectionState.Connected -> "LIVE • ${connectionState.hostIp}" to MaterialTheme.colorScheme.secondary
+        is ConnectionState.Connected -> {
+            val mode = if (connectionState.isUsbTunnel) "USB-C" else "LIVE"
+            "$mode • ${connectionState.hostIp}" to MaterialTheme.colorScheme.secondary
+        }
+        is ConnectionState.AwaitingPin -> "ENTER 6-DIGIT PIN" to MaterialTheme.colorScheme.tertiary
         is ConnectionState.Connecting -> "CONNECTING" to MaterialTheme.colorScheme.tertiary
         is ConnectionState.Error -> "OFFLINE • RETRY" to MaterialTheme.colorScheme.error
         ConnectionState.Disconnected -> "STANDBY" to MaterialTheme.colorScheme.primary
@@ -476,6 +496,7 @@ private fun EmptyDiscoveryCard() {
 @Composable
 private fun DiscoveredHostCard(
     host: DiscoveredHost,
+    isPaired: Boolean,
     isConnectedToThis: Boolean,
     onConnect: () -> Unit,
 ) {
@@ -508,13 +529,20 @@ private fun DiscoveredHostCard(
                     tint = MaterialTheme.colorScheme.secondary,
                 )
             }
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(
-                    text = host.hostname,
-                    style = MaterialTheme.typography.titleMedium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = host.hostname,
+                        style = MaterialTheme.typography.titleMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    PairingTrustBadge(isPaired = isPaired)
+                }
                 Text(
                     text = "${host.ipAddress}:${host.controlPort} • ${host.monitorCount} Display(s)",
                     style = MaterialTheme.typography.labelMedium,
@@ -530,8 +558,94 @@ private fun DiscoveredHostCard(
                 onClick = onConnect,
                 modifier = Modifier.testTag("connect_discovered_${host.ipAddress}"),
             ) {
-                Text(if (isConnectedToThis) "Active" else "Connect")
+                Text(if (isConnectedToThis) "Active" else if (isPaired) "Connect" else "Pair")
             }
+        }
+    }
+}
+
+@Composable
+private fun UsbCQuickConnectCard(
+    isConnecting: Boolean,
+    onConnectUsbC: () -> Unit,
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = MaterialTheme.shapes.medium,
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(MaterialTheme.colorScheme.primaryContainer),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Usb,
+                    contentDescription = "USB-C wired tunnel mode",
+                    tint = MaterialTheme.colorScheme.primary,
+                )
+            }
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = stringResource(R.string.usbc_card_title),
+                    style = MaterialTheme.typography.titleMedium,
+                )
+                Text(
+                    text = stringResource(R.string.usbc_card_body),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            OutlinedButton(
+                onClick = onConnectUsbC,
+                enabled = !isConnecting,
+                modifier = Modifier.testTag("connect_usbc_button"),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+            ) {
+                Text(stringResource(R.string.action_connect_usbc))
+            }
+        }
+    }
+}
+
+@Composable
+private fun PairingTrustBadge(isPaired: Boolean) {
+    val badgeColor = if (isPaired) {
+        MaterialTheme.colorScheme.secondary
+    } else {
+        MaterialTheme.colorScheme.tertiary
+    }
+    Surface(
+        shape = RoundedCornerShape(6.dp),
+        color = badgeColor.copy(alpha = 0.14f),
+        border = BorderStroke(1.dp, badgeColor.copy(alpha = 0.5f)),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Icon(
+                imageVector = if (isPaired) Icons.Outlined.VerifiedUser else Icons.Outlined.Lock,
+                contentDescription = if (isPaired) "Paired host" else "PIN required",
+                tint = badgeColor,
+                modifier = Modifier.size(12.dp),
+            )
+            Text(
+                text = stringResource(if (isPaired) R.string.badge_paired else R.string.badge_pin_required),
+                style = MaterialTheme.typography.labelSmall,
+                color = badgeColor,
+            )
         }
     }
 }
@@ -713,7 +827,9 @@ private fun ManualConnectCard(
 @Composable
 private fun SavedHostCard(
     profile: SavedHostProfile,
+    hasSavedLayout: Boolean,
     onConnect: () -> Unit,
+    onForgetPairing: () -> Unit,
     onDelete: () -> Unit,
 ) {
     Card(
@@ -727,17 +843,27 @@ private fun SavedHostCard(
                 .fillMaxWidth()
                 .padding(horizontal = 14.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Column(modifier = Modifier.weight(1f)) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = profile.name,
+                        style = MaterialTheme.typography.titleMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    PairingTrustBadge(isPaired = profile.isPaired)
+                }
                 Text(
-                    text = profile.name,
-                    style = MaterialTheme.typography.titleMedium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    text = "${profile.ipAddress} • TCP:${profile.controlPort} / UDP:${profile.mediaPort} • ${profile.preferredCodec.displayName}",
+                    text = buildString {
+                        append("${profile.ipAddress} • ${profile.preferredCodec.displayName}")
+                        if (hasSavedLayout) append(" • Saved Arc")
+                    },
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
@@ -749,7 +875,19 @@ private fun SavedHostCard(
                 modifier = Modifier.testTag("connect_saved_${profile.ipAddress}"),
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
             ) {
-                Text("Connect")
+                Text(if (profile.isPaired) "Connect" else "Pair")
+            }
+            if (profile.isPaired) {
+                IconButton(
+                    onClick = onForgetPairing,
+                    modifier = Modifier.testTag("forget_pair_${profile.ipAddress}"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.LinkOff,
+                        contentDescription = "Forget saved pairing token for ${profile.name}",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
             }
             IconButton(
                 onClick = onDelete,
