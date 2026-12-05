@@ -196,11 +196,18 @@ impl FrameReassembler {
         Ok(self.push_chunk(header, payload))
     }
 
+    pub const MAX_CHUNKS_PER_FRAME: usize = 512;
+    pub const MAX_FRAME_BYTES: usize = 2 * 1024 * 1024;
+
     pub fn push_chunk(&mut self, header: MediaPacketHeader, payload: &[u8]) -> ReassemblyOutcome {
         self.packets_received += 1;
         let chunk_total = header.chunk_total as usize;
         let chunk_idx = header.chunk_idx as usize;
-        if chunk_total == 0 || chunk_idx >= chunk_total {
+        if chunk_total == 0
+            || chunk_total > Self::MAX_CHUNKS_PER_FRAME
+            || chunk_idx >= chunk_total
+            || payload.len() > Self::MAX_FRAME_BYTES
+        {
             return ReassemblyOutcome::Pending;
         }
 
@@ -238,7 +245,20 @@ impl FrameReassembler {
             total_bytes: 0,
         });
 
+        // Guard against forged chunks claiming a different chunk_total for an in-flight frame_id
+        if entry.chunk_total != chunk_total || chunk_idx >= entry.chunks.len() {
+            return ReassemblyOutcome::Pending;
+        }
+
         if entry.chunks[chunk_idx].is_none() {
+            if entry.total_bytes.saturating_add(payload.len()) > Self::MAX_FRAME_BYTES {
+                self.pending.remove(&header.frame_id);
+                self.frames_dropped += 1;
+                return ReassemblyOutcome::DroppedAndNeedsIdr {
+                    monitor_id: self.monitor_id,
+                    dropped_frame_id: header.frame_id,
+                };
+            }
             entry.chunks[chunk_idx] = Some(payload.to_vec());
             entry.received += 1;
             entry.total_bytes += payload.len();
@@ -360,5 +380,44 @@ mod tests {
             reassembler.push_datagram(&pkts12[0]).unwrap(),
             ReassemblyOutcome::DroppedAndNeedsIdr { monitor_id: 0, .. }
         ));
+    }
+
+    #[test]
+    fn mismatched_chunk_total_does_not_panic_and_oversized_chunk_total_is_rejected() {
+        let mut reassembler = FrameReassembler::new(0);
+
+        // First chunk declares chunk_total = 2
+        let hdr1 = MediaPacketHeader {
+            stream_type: STREAM_TYPE_VIDEO,
+            monitor_id: 0,
+            flags: FLAG_IDR_KEYFRAME,
+            reserved: 0,
+            frame_id: 77,
+            chunk_idx: 0,
+            chunk_total: 2,
+            timestamp_us: 1000,
+        };
+        assert_eq!(reassembler.push_chunk(hdr1, &[1, 2, 3]), ReassemblyOutcome::Pending);
+
+        // Forged second chunk for same frame_id claims chunk_total = 5 and chunk_idx = 4
+        // Previously panicked with index out of bounds; must safely ignore.
+        let forged = MediaPacketHeader {
+            chunk_idx: 4,
+            chunk_total: 5,
+            ..hdr1
+        };
+        assert_eq!(reassembler.push_chunk(forged, &[9, 9, 9]), ReassemblyOutcome::Pending);
+
+        // Oversized chunk_total above MAX_CHUNKS_PER_FRAME must be rejected without allocating
+        let oom_attempt = MediaPacketHeader {
+            frame_id: 78,
+            chunk_idx: 0,
+            chunk_total: u16::MAX,
+            ..hdr1
+        };
+        assert_eq!(
+            reassembler.push_chunk(oom_attempt, &[0xAA; 16]),
+            ReassemblyOutcome::Pending
+        );
     }
 }

@@ -143,9 +143,19 @@ class HostDiscoveryClient(
         if (existingIdx >= 0) {
             current[existingIdx] = host
         } else {
+            if (current.size >= MAX_DISCOVERED_HOSTS) {
+                val oldestIdx = current.indices.minByOrNull { current[it].lastSeenEpochMs }
+                if (oldestIdx != null) {
+                    current.removeAt(oldestIdx)
+                }
+            }
             current.add(host)
         }
         _discoveredHosts.value = current.sortedBy { it.hostname.lowercase() }
+    }
+
+    companion object {
+        private const val MAX_DISCOVERED_HOSTS = 32
     }
 
     private fun acquireMulticastLock() {

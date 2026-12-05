@@ -67,7 +67,7 @@ impl MttVddConfig {
     pub fn render_vdd_settings_xml(&self) -> Result<String, HostError> {
         self.validate()?;
         let is_hdr = self.color_depth == ColorDepth::Hdr10Bit;
-        let gpu_name = self.gpu_friendly_name.as_deref().unwrap_or("default");
+        let gpu_name = escape_xml(self.gpu_friendly_name.as_deref().unwrap_or("default"));
 
         Ok(format!(
             r#"<?xml version="1.0" encoding="utf-8"?>
@@ -79,7 +79,6 @@ impl MttVddConfig {
         <friendlyname>{gpu_name}</friendlyname>
     </gpu>
     <global>
-        <g_refresh_rate>{hz}</g_refresh_rate>
         <g_refresh_rate>{hz}</g_refresh_rate>
     </global>
     <resolutions>
@@ -156,6 +155,22 @@ pub fn is_virtual_display_adapter(adapter_description: &str) -> bool {
         || lower.contains("parsec virtual display")
 }
 
+fn escape_xml(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -175,6 +190,17 @@ mod tests {
         assert!(xml.contains("<width>2560</width>"));
         assert!(xml.contains("<HDRPlus>true</HDRPlus>"));
         assert!(xml.contains("NVIDIA GeForce RTX 4080"));
+    }
+
+    #[test]
+    fn escapes_xml_special_characters_in_gpu_name() {
+        let cfg = MttVddConfig {
+            gpu_friendly_name: Some("RTX</friendlyname><evil>&\"'".to_string()),
+            ..MttVddConfig::default()
+        };
+        let xml = cfg.render_vdd_settings_xml().unwrap();
+        assert!(xml.contains("<friendlyname>RTX&lt;/friendlyname&gt;&lt;evil&gt;&amp;&quot;&apos;</friendlyname>"));
+        assert!(!xml.contains("<evil>"));
     }
 
     #[test]

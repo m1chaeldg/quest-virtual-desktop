@@ -1,24 +1,34 @@
 //! 6-Digit PIN Pairing & Trusted Device Token Manager for the Windows 11 Host.
 //!
 //! Protects TCP `:9941` (`SendInput` / Clipboard) and UDP `:9942` (Display Stream) from
-//! unauthorized LAN devices via HMAC-SHA256 challenge-response authentication.
+//! unauthorized LAN devices via HMAC-SHA256 challenge-response authentication with
+//! OS CSPRNG entropy and cross-connection per-IP brute-force lockout.
 
 use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use quad_desk_protocol::{
-    compute_pin_proof, compute_token_proof, constant_time_eq_32, from_hex, sha256, to_hex,
-    PairStatus, PAIR_NONCE_BYTES, PAIR_TOKEN_BYTES,
+    compute_pin_proof, compute_token_proof, constant_time_eq_32, from_hex, to_hex, PairStatus,
+    PAIR_NONCE_BYTES, PAIR_TOKEN_BYTES,
 };
 use serde::{Deserialize, Serialize};
 
 pub const MAX_PAIR_ATTEMPTS_PER_CONN: u8 = 5;
+pub const MAX_FAILED_ATTEMPTS_PER_IP: u8 = 5;
+pub const IP_LOCKOUT_DURATION: Duration = Duration::from_secs(300);
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 struct TrustedStoreFile {
     trusted_clients: HashMap<String, String>,
+}
+
+#[derive(Clone, Debug)]
+struct IpFailureRecord {
+    failures: u8,
+    locked_until: Option<Instant>,
 }
 
 #[derive(Clone, Debug)]
@@ -28,14 +38,14 @@ pub struct PairVerificationOutcome {
     pub message: String,
 }
 
-/// Manages the active 6-digit Pairing PIN and persisted trusted-client tokens.
+/// Manages the active 6-digit Pairing PIN, OS CSPRNG nonces/tokens, and cross-connection IP lockout.
 pub struct HostPairingManager {
     host_id: String,
     require_pairing: bool,
     active_pin: String,
     store_path: PathBuf,
     trusted_tokens: Mutex<HashMap<String, [u8; PAIR_TOKEN_BYTES]>>,
-    entropy_counter: Mutex<u64>,
+    ip_failures: Mutex<HashMap<IpAddr, IpFailureRecord>>,
 }
 
 impl HostPairingManager {
@@ -53,7 +63,7 @@ impl HostPairingManager {
             active_pin,
             store_path,
             trusted_tokens: Mutex::new(trusted_tokens),
-            entropy_counter: Mutex::new(1),
+            ip_failures: Mutex::new(HashMap::new()),
         }
     }
 
@@ -73,23 +83,64 @@ impl HostPairingManager {
         self.trusted_tokens.lock().map(|m| m.len()).unwrap_or(0)
     }
 
-    /// Generates a fresh 16-byte nonce for each incoming TCP connection.
+    /// Returns true if `peer_ip` is currently under brute-force lockout across reconnects.
+    pub fn is_peer_locked_out(&self, peer_ip: IpAddr) -> bool {
+        let Ok(mut guard) = self.ip_failures.lock() else {
+            return false;
+        };
+        let now = Instant::now();
+        if let Some(rec) = guard.get_mut(&peer_ip) {
+            if let Some(until) = rec.locked_until {
+                if now < until {
+                    return true;
+                }
+                rec.failures = 0;
+                rec.locked_until = None;
+            }
+        }
+        false
+    }
+
+    /// Generates a fresh cryptographically random 16-byte nonce for each incoming TCP connection.
     pub fn generate_nonce(&self) -> [u8; PAIR_NONCE_BYTES] {
-        let bytes = self.mix_entropy(b"quaddesk-nonce");
         let mut nonce = [0u8; PAIR_NONCE_BYTES];
-        nonce.copy_from_slice(&bytes[..PAIR_NONCE_BYTES]);
+        fill_os_random(&mut nonce);
         nonce
     }
 
-    /// Verifies an incoming `PairAuth` HMAC-SHA256 proof against either:
-    /// 1. A previously persisted trusted-client token for `client_id`, or
-    /// 2. The active 6-digit PIN (which mints and persists a reusable 32-byte token on success).
+    /// Verifies an incoming `PairAuth` proof without peer IP tracking (defaults to loopback).
     pub fn verify_auth(
         &self,
         nonce: &[u8; PAIR_NONCE_BYTES],
         client_id: &str,
         hmac_proof: &[u8; 32],
     ) -> PairVerificationOutcome {
+        self.verify_auth_for_peer(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            nonce,
+            client_id,
+            hmac_proof,
+        )
+    }
+
+    /// Verifies an incoming `PairAuth` HMAC-SHA256 proof with persistent cross-connection
+    /// per-IP brute-force lockout protection.
+    pub fn verify_auth_for_peer(
+        &self,
+        peer_ip: IpAddr,
+        nonce: &[u8; PAIR_NONCE_BYTES],
+        client_id: &str,
+        hmac_proof: &[u8; 32],
+    ) -> PairVerificationOutcome {
+        if self.is_peer_locked_out(peer_ip) {
+            return PairVerificationOutcome {
+                status: PairStatus::LockedOut,
+                issued_token: None,
+                message: "Too many failed pairing attempts from this address; try again later."
+                    .to_string(),
+            };
+        }
+
         let clean_client = client_id.trim();
         if clean_client.is_empty() {
             return PairVerificationOutcome {
@@ -104,6 +155,7 @@ impl HostPairingManager {
             if let Some(existing_token) = guard.get(clean_client) {
                 let expected = compute_token_proof(existing_token, nonce, clean_client);
                 if constant_time_eq_32(&expected, hmac_proof) {
+                    self.clear_peer_failures(peer_ip);
                     return PairVerificationOutcome {
                         status: PairStatus::Ok,
                         issued_token: Some(*existing_token),
@@ -116,7 +168,9 @@ impl HostPairingManager {
         // 2. Fall back to active 6-digit PIN verification
         let expected_pin = compute_pin_proof(&self.active_pin, nonce, clean_client);
         if constant_time_eq_32(&expected_pin, hmac_proof) {
-            let new_token = self.mix_entropy(clean_client.as_bytes());
+            self.clear_peer_failures(peer_ip);
+            let mut new_token = [0u8; PAIR_TOKEN_BYTES];
+            fill_os_random(&mut new_token);
             if let Ok(mut guard) = self.trusted_tokens.lock() {
                 guard.insert(clean_client.to_string(), new_token);
                 save_trusted_tokens(&self.store_path, &guard);
@@ -128,36 +182,47 @@ impl HostPairingManager {
             };
         }
 
-        PairVerificationOutcome {
-            status: PairStatus::InvalidPin,
-            issued_token: None,
-            message: "Invalid 6-digit PIN or expired pairing token".to_string(),
+        let now_locked = self.record_peer_failure(peer_ip);
+        if now_locked {
+            PairVerificationOutcome {
+                status: PairStatus::LockedOut,
+                issued_token: None,
+                message: "Too many failed pairing attempts; temporarily locked out.".to_string(),
+            }
+        } else {
+            PairVerificationOutcome {
+                status: PairStatus::InvalidPin,
+                issued_token: None,
+                message: "Invalid 6-digit PIN or expired pairing token".to_string(),
+            }
         }
     }
 
-    fn mix_entropy(&self, domain: &[u8]) -> [u8; 32] {
-        let now_nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let seq = self
-            .entropy_counter
-            .lock()
-            .map(|mut c| {
-                *c = c.wrapping_add(1);
-                *c
-            })
-            .unwrap_or(1);
-        let pid = std::process::id();
+    fn record_peer_failure(&self, peer_ip: IpAddr) -> bool {
+        let Ok(mut guard) = self.ip_failures.lock() else {
+            return false;
+        };
+        // Bound map growth under spoofed/many-IP scans
+        if guard.len() >= 1024 && !guard.contains_key(&peer_ip) {
+            let now = Instant::now();
+            guard.retain(|_, v| v.locked_until.map(|t| t > now).unwrap_or(false));
+        }
+        let rec = guard.entry(peer_ip).or_insert(IpFailureRecord {
+            failures: 0,
+            locked_until: None,
+        });
+        rec.failures = rec.failures.saturating_add(1);
+        if rec.failures >= MAX_FAILED_ATTEMPTS_PER_IP {
+            rec.locked_until = Some(Instant::now() + IP_LOCKOUT_DURATION);
+            return true;
+        }
+        false
+    }
 
-        let mut seed = Vec::with_capacity(64 + domain.len());
-        seed.extend_from_slice(domain);
-        seed.extend_from_slice(&now_nanos.to_le_bytes());
-        seed.extend_from_slice(&seq.to_le_bytes());
-        seed.extend_from_slice(&pid.to_le_bytes());
-        seed.extend_from_slice(self.host_id.as_bytes());
-        seed.extend_from_slice(self.active_pin.as_bytes());
-        sha256(&seed)
+    fn clear_peer_failures(&self, peer_ip: IpAddr) {
+        if let Ok(mut guard) = self.ip_failures.lock() {
+            guard.remove(&peer_ip);
+        }
     }
 }
 
@@ -165,19 +230,53 @@ fn sanitize_pin(raw: &str) -> String {
     raw.chars().filter(|c| c.is_ascii_digit()).take(6).collect()
 }
 
+/// Fills `buf` using the operating system's cryptographically secure random number generator.
+fn fill_os_random(buf: &mut [u8]) {
+    #[cfg(windows)]
+    {
+        #[link(name = "bcrypt")]
+        extern "system" {
+            fn BCryptGenRandom(
+                h_algorithm: *mut core::ffi::c_void,
+                pb_buffer: *mut u8,
+                cb_buffer: u32,
+                dw_flags: u32,
+            ) -> i32;
+        }
+        const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+        let status = unsafe {
+            BCryptGenRandom(
+                core::ptr::null_mut(),
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        assert_eq!(status, 0, "OS CSPRNG (BCryptGenRandom) failed");
+    }
+
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        let mut f = std::fs::File::open("/dev/urandom")
+            .expect("OS CSPRNG (/dev/urandom) must be readable");
+        f.read_exact(buf)
+            .expect("OS CSPRNG (/dev/urandom) failed to fill buffer");
+    }
+}
+
 fn generate_six_digit_pin() -> String {
-    let now_nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let pid = std::process::id();
-    let mut seed = Vec::with_capacity(24);
-    seed.extend_from_slice(&now_nanos.to_le_bytes());
-    seed.extend_from_slice(&pid.to_le_bytes());
-    seed.extend_from_slice(b"quaddesk-pin");
-    let digest = sha256(&seed);
-    let val = u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]]) % 1_000_000;
-    format!("{val:06}")
+    // Rejection sampling avoids modulo bias across 000000..=999999
+    let threshold = u32::MAX - (u32::MAX % 1_000_000);
+    loop {
+        let mut raw = [0u8; 4];
+        fill_os_random(&mut raw);
+        let v = u32::from_le_bytes(raw);
+        if v < threshold {
+            let pin = v % 1_000_000;
+            return format!("{pin:06}");
+        }
+    }
 }
 
 fn default_trusted_store_path() -> PathBuf {
@@ -226,7 +325,13 @@ fn save_trusted_tokens(path: &PathBuf, map: &HashMap<String, [u8; PAIR_TOKEN_BYT
             .collect(),
     };
     if let Ok(json) = serde_json::to_string_pretty(&file) {
-        let _ = std::fs::write(path, json);
+        if std::fs::write(path, json).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+            }
+        }
     }
 }
 
@@ -260,5 +365,30 @@ mod tests {
         let tok_proof = compute_token_proof(&token, &nonce2, "quest3-unit-test");
         let reconnect_res = mgr.verify_auth(&nonce2, "quest3-unit-test", &tok_proof);
         assert_eq!(reconnect_res.status, PairStatus::Ok);
+    }
+
+    #[test]
+    fn cross_connection_ip_lockout_blocks_pin_bruteforce() {
+        let mgr = HostPairingManager::new(
+            "WIN11-LOCKOUT".to_string(),
+            true,
+            Some("123456".to_string()),
+        );
+        let attacker_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 99));
+        for attempt in 1..=MAX_FAILED_ATTEMPTS_PER_IP {
+            let nonce = mgr.generate_nonce();
+            let bad = compute_pin_proof("999999", &nonce, "attacker");
+            let res = mgr.verify_auth_for_peer(attacker_ip, &nonce, "attacker", &bad);
+            if attempt < MAX_FAILED_ATTEMPTS_PER_IP {
+                assert_eq!(res.status, PairStatus::InvalidPin);
+            } else {
+                assert_eq!(res.status, PairStatus::LockedOut);
+            }
+        }
+        // Even the valid PIN is rejected while locked out
+        let nonce = mgr.generate_nonce();
+        let valid = compute_pin_proof("123456", &nonce, "attacker");
+        let locked_res = mgr.verify_auth_for_peer(attacker_ip, &nonce, "attacker", &valid);
+        assert_eq!(locked_res.status, PairStatus::LockedOut);
     }
 }

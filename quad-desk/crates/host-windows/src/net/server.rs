@@ -256,9 +256,22 @@ fn handle_client_connection(
 
     let require_pairing = shared.pairing.require_pairing();
     let mut authenticated = !require_pairing;
+    let connected_at = Instant::now();
+    const UNAUTH_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
     let mut challenge_nonce = shared.pairing.generate_nonce();
     let mut failed_pair_attempts: u8 = 0;
     let mut pending_handshake: Option<(VideoCodec, u16)> = None;
+
+    if require_pairing && shared.pairing.is_peer_locked_out(peer_ip) {
+        let locked = CompactControlPacket::PairResult {
+            status: PairStatus::LockedOut,
+            issued_token: None,
+            message: "Too many failed pairing attempts; temporarily locked out.".to_string(),
+        }
+        .encode_framed();
+        let _ = write_all_flush(&mut stream, &locked);
+        return;
+    }
 
     let complete_handshake =
         |stream: &mut TcpStream, codec: VideoCodec, client_udp_port: u16| {
@@ -301,6 +314,10 @@ fn handle_client_connection(
         };
 
     while !stop_flag.load(Ordering::Acquire) {
+        if !authenticated && connected_at.elapsed() >= UNAUTH_HANDSHAKE_TIMEOUT {
+            warn!(peer = %peer_ip, "Closing unauthenticated TCP connection after handshake timeout");
+            break;
+        }
         let body = match read_length_prefixed_body(&mut stream) {
             Ok(Some(b)) => b,
             Ok(None) => continue,
@@ -357,20 +374,26 @@ fn handle_client_connection(
                 client_id,
                 hmac_proof,
             } => {
-                if failed_pair_attempts >= MAX_PAIR_ATTEMPTS_PER_CONN {
+                if failed_pair_attempts >= MAX_PAIR_ATTEMPTS_PER_CONN
+                    || shared.pairing.is_peer_locked_out(peer_ip)
+                {
                     let locked = CompactControlPacket::PairResult {
                         status: PairStatus::LockedOut,
                         issued_token: None,
-                        message: "Too many failed PIN attempts; reconnect to retry".to_string(),
+                        message: "Too many failed pairing attempts; temporarily locked out."
+                            .to_string(),
                     }
                     .encode_framed();
                     let _ = write_all_flush(&mut stream, &locked);
                     break;
                 }
 
-                let outcome = shared
-                    .pairing
-                    .verify_auth(&challenge_nonce, &client_id, &hmac_proof);
+                let outcome = shared.pairing.verify_auth_for_peer(
+                    peer_ip,
+                    &challenge_nonce,
+                    &client_id,
+                    &hmac_proof,
+                );
                 let result_pkt = CompactControlPacket::PairResult {
                     status: outcome.status,
                     issued_token: outcome.issued_token,
@@ -397,6 +420,9 @@ fn handle_client_connection(
                         attempts = failed_pair_attempts,
                         "Rejected unauthenticated pairing attempt"
                     );
+                    if outcome.status == PairStatus::LockedOut {
+                        break;
+                    }
                 }
             }
 
@@ -454,7 +480,9 @@ fn handle_client_connection(
             CompactControlPacket::RequestKeyframe { monitor_id } => {
                 if authenticated {
                     if let Ok(mut idrs) = shared.pending_idr_monitors.lock() {
-                        idrs.push(monitor_id);
+                        if !idrs.contains(&monitor_id) && idrs.len() < 16 {
+                            idrs.push(monitor_id);
+                        }
                     }
                 }
             }

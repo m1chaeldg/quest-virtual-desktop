@@ -41,7 +41,10 @@ param(
     [switch]$Force,
 
     [Parameter(Mandatory = $false)]
-    [switch]$SyncDeviceConfig
+    [switch]$SyncDeviceConfig,
+
+    [Parameter(Mandatory = $false)]
+    [switch]$AllowUnverified
 )
 
 $ErrorActionPreference = 'Stop'
@@ -207,7 +210,7 @@ try {
         Invoke-WebRequest -Uri $questAsset.browser_download_url -OutFile $apkPath
     }
 
-    # Verify SHA-256 against SHA256SUMS.txt if present
+    # Require SHA-256 verification against SHA256SUMS.txt unless explicitly overridden
     $sumsAsset = $latest.assets | Where-Object { $_.name -eq 'SHA256SUMS.txt' } | Select-Object -First 1
     if ($sumsAsset) {
         $sumsPath = Join-Path $tempDir 'SHA256SUMS.txt'
@@ -216,8 +219,14 @@ try {
         } else {
             Invoke-WebRequest -Uri $sumsAsset.browser_download_url -OutFile $sumsPath
         }
-        $expectedLine = Get-Content -Path $sumsPath | Where-Object { $_ -match [regex]::Escape($questAsset.name) } | Select-Object -First 1
-        if ($expectedLine) {
+        $exactPattern = '^[0-9a-fA-F]{64}\s+\*?' + [regex]::Escape($questAsset.name) + '$'
+        $expectedLine = Get-Content -Path $sumsPath | Where-Object { $_.Trim() -match $exactPattern } | Select-Object -First 1
+        if (-not $expectedLine) {
+            if (-not $AllowUnverified) {
+                throw "SHA256SUMS.txt does not contain an exact entry for $($questAsset.name). Aborting sideload (pass -AllowUnverified to override)."
+            }
+            Write-Warning "Skipping missing SHA256SUMS.txt entry because -AllowUnverified was set."
+        } else {
             $expectedHash = ($expectedLine.Trim() -split '\s+')[0].ToLowerInvariant()
             $actualHash = (Get-FileHash -Path $apkPath -Algorithm SHA256).Hash.ToLowerInvariant()
             if ($actualHash -ne $expectedHash) {
@@ -225,6 +234,10 @@ try {
             }
             Write-Host "    SHA-256 verified: $actualHash" -ForegroundColor Green
         }
+    } elseif (-not $AllowUnverified) {
+        throw "Release $($latest.tag_name) is missing SHA256SUMS.txt. Aborting unverified sideload (pass -AllowUnverified to override)."
+    } else {
+        Write-Warning "Release is missing SHA256SUMS.txt; proceeding because -AllowUnverified was set."
     }
 
     Write-Host "==> Sideloading $($questAsset.name) onto Meta Quest 3 via ADB..." -ForegroundColor Cyan
@@ -234,11 +247,12 @@ try {
     }
 
     if ($SyncDeviceConfig) {
+        # Security: never write plaintext GitHub PATs onto shared /sdcard external storage.
         $cfgObj = [ordered]@{
             repo                   = $Repo
             channel                = $Channel
             auto_check             = $true
-            github_token           = if ($Channel -eq 'draft') { $Token } else { '' }
+            github_token           = ''
             open_browser_on_update = $false
         }
         $cfgPath = Join-Path $tempDir 'update_config.json'
@@ -246,6 +260,9 @@ try {
         $remoteDir = '/sdcard/Android/data/com.quaddesk.quest/files'
         Invoke-Adb @('shell', 'mkdir', '-p', $remoteDir) | Out-Null
         Invoke-Adb @('push', $cfgPath, "$remoteDir/update_config.json") | Out-Null
+        if ($Channel -eq 'draft' -and -not [string]::IsNullOrWhiteSpace($Token)) {
+            Write-Warning "Omitted github_token from /sdcard/Android/data/.../update_config.json to avoid storing credentials on shared external storage."
+        }
         Write-Host "    Synced on-device Quest 3 update_config.json ($Channel channel)" -ForegroundColor Green
     }
 

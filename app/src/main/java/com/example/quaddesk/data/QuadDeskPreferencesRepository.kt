@@ -96,7 +96,7 @@ class QuadDeskPreferencesRepository(private val context: Context) {
             updateChannel = updateChannel,
             autoCheckUpdates = prefs[Keys.AUTO_CHECK_UPDATES] ?: true,
             updateRepoSlug = prefs[Keys.UPDATE_REPO_SLUG].orEmpty(),
-            githubAuthToken = prefs[Keys.GITHUB_AUTH_TOKEN].orEmpty(),
+            githubAuthToken = SecureTokenCipher.decrypt(prefs[Keys.GITHUB_AUTH_TOKEN].orEmpty()),
         )
     }
 
@@ -238,14 +238,17 @@ class QuadDeskPreferencesRepository(private val context: Context) {
     suspend fun saveUpdateConfig(repoSlug: String, token: String) {
         context.quadDeskDataStore.edit { prefs ->
             prefs[Keys.UPDATE_REPO_SLUG] = repoSlug.trim()
-            prefs[Keys.GITHUB_AUTH_TOKEN] = token.trim()
+            val cleanToken = token.trim()
+            prefs[Keys.GITHUB_AUTH_TOKEN] = if (cleanToken.isEmpty()) "" else SecureTokenCipher.encrypt(cleanToken)
         }
     }
 
     private fun serializeHosts(hosts: List<SavedHostProfile>): String =
         hosts.joinToString("\n") { h ->
-            val safeName = h.name.replace("|", " ").replace("\n", " ")
-            "$safeName|${h.ipAddress}|${h.controlPort}|${h.mediaPort}|${h.preferredCodec.name}|${h.pairingTokenHex}|${h.lastPairedEpochMs}"
+            val safeName = h.name.replace("|", " ").replace("\n", " ").replace("\r", " ")
+            val safeIp = h.ipAddress.replace("|", "").replace("\n", "").replace("\r", "").trim()
+            val storedToken = if (h.pairingTokenHex.isBlank()) "" else SecureTokenCipher.encrypt(h.pairingTokenHex)
+            "$safeName|$safeIp|${h.controlPort}|${h.mediaPort}|${h.preferredCodec.name}|$storedToken|${h.lastPairedEpochMs}"
         }
 
     private fun deserializeHosts(raw: String): List<SavedHostProfile> {
@@ -256,7 +259,7 @@ class QuadDeskPreferencesRepository(private val context: Context) {
             val ip = parts[1].trim()
             if (ip.isEmpty()) return@mapNotNull null
             val codec = runCatching { VideoCodec.valueOf(parts[4]) }.getOrDefault(VideoCodec.HEVC)
-            val tokenHex = parts.getOrNull(5)?.trim().orEmpty()
+            val tokenHex = SecureTokenCipher.decrypt(parts.getOrNull(5)?.trim().orEmpty())
             val pairedAt = parts.getOrNull(6)?.toLongOrNull() ?: 0L
             SavedHostProfile(
                 name = parts[0].ifBlank { ip },

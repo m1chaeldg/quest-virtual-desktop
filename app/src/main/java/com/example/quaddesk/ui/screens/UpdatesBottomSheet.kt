@@ -67,6 +67,7 @@ import com.example.BuildConfig
 import com.example.R
 import com.example.quaddesk.data.QuadDeskUserPreferences
 import com.example.quaddesk.update.GitHubReleaseInfo
+import com.example.quaddesk.update.GitHubReleaseUpdater
 import com.example.quaddesk.update.UpdateChannel
 import com.example.quaddesk.update.UpdateCheckState
 
@@ -93,8 +94,8 @@ fun UpdatesBottomSheet(
     var tokenVisible by rememberSaveable { mutableStateOf(false) }
 
     fun openExternalUrl(url: String) {
-        if (!url.startsWith("https://")) {
-            onFeedbackMessage("Invalid release URL.")
+        if (!GitHubReleaseUpdater.isTrustedGitHubUrl(url)) {
+            onFeedbackMessage("Blocked untrusted release URL.")
             return
         }
         val launched = runCatching {

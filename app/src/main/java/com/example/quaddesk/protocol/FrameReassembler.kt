@@ -79,7 +79,15 @@ class MonitorFrameReassembler(
         payloadLength: Int,
     ): ReassemblyOutcome {
         packetsReceived++
-        if (header.chunkTotal <= 0 || header.chunkIdx >= header.chunkTotal || payloadLength < 0) {
+        if (header.chunkTotal <= 0 ||
+            header.chunkTotal > MAX_CHUNKS_PER_FRAME ||
+            header.chunkIdx < 0 ||
+            header.chunkIdx >= header.chunkTotal ||
+            payloadOffset < 0 ||
+            payloadLength < 0 ||
+            payloadOffset + payloadLength > datagram.size ||
+            payloadLength > MAX_FRAME_BYTES
+        ) {
             return ReassemblyOutcome.Pending
         }
         // Ignore stale chunks from frames already completed or discarded
@@ -115,6 +123,16 @@ class MonitorFrameReassembler(
                 isIdr = header.isIdrKeyframe,
                 timestampUs = header.timestampUs,
             )
+        }
+
+        // Reject inconsistent chunkTotal or frames exceeding memory budget
+        if (entry.chunkTotal != header.chunkTotal) {
+            return ReassemblyOutcome.Pending
+        }
+        if (entry.chunks[header.chunkIdx] == null && entry.totalBytes + slice.size > MAX_FRAME_BYTES) {
+            pending.remove(header.frameId)
+            framesDropped++
+            return ReassemblyOutcome.DroppedAndNeedsIdr(monitorId, header.frameId)
         }
 
         val isComplete = entry.addChunk(header.chunkIdx, slice)
@@ -164,5 +182,10 @@ class MonitorFrameReassembler(
     fun reset() {
         pending.clear()
         lastCompletedFrameId = -1L
+    }
+
+    companion object {
+        const val MAX_CHUNKS_PER_FRAME = 512
+        const val MAX_FRAME_BYTES = 2 * 1024 * 1024
     }
 }

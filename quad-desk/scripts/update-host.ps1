@@ -37,7 +37,10 @@ param(
     [switch]$CheckOnly,
 
     [Parameter(Mandatory = $false)]
-    [switch]$Force
+    [switch]$Force,
+
+    [Parameter(Mandatory = $false)]
+    [switch]$AllowUnverified
 )
 
 $ErrorActionPreference = 'Stop'
@@ -201,7 +204,7 @@ try {
         Invoke-WebRequest -Uri $hostAsset.browser_download_url -OutFile $zipPath
     }
 
-    # Verify SHA-256 against SHA256SUMS.txt if published alongside the release
+    # Require SHA-256 verification against SHA256SUMS.txt unless explicitly overridden
     $sumsAsset = $latest.assets | Where-Object { $_.name -eq 'SHA256SUMS.txt' } | Select-Object -First 1
     if ($sumsAsset) {
         $sumsPath = Join-Path $tempDir 'SHA256SUMS.txt'
@@ -210,8 +213,14 @@ try {
         } else {
             Invoke-WebRequest -Uri $sumsAsset.browser_download_url -OutFile $sumsPath
         }
-        $expectedLine = Get-Content -Path $sumsPath | Where-Object { $_ -match [regex]::Escape($hostAsset.name) } | Select-Object -First 1
-        if ($expectedLine) {
+        $exactPattern = '^[0-9a-fA-F]{64}\s+\*?' + [regex]::Escape($hostAsset.name) + '$'
+        $expectedLine = Get-Content -Path $sumsPath | Where-Object { $_.Trim() -match $exactPattern } | Select-Object -First 1
+        if (-not $expectedLine) {
+            if (-not $AllowUnverified) {
+                throw "SHA256SUMS.txt does not contain an exact entry for $($hostAsset.name). Aborting update (pass -AllowUnverified to override)."
+            }
+            Write-Warning "Skipping missing SHA256SUMS.txt entry because -AllowUnverified was set."
+        } else {
             $expectedHash = ($expectedLine.Trim() -split '\s+')[0].ToLowerInvariant()
             $actualHash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
             if ($actualHash -ne $expectedHash) {
@@ -219,9 +228,30 @@ try {
             }
             Write-Host "    SHA-256 verified: $actualHash" -ForegroundColor Green
         }
+    } elseif (-not $AllowUnverified) {
+        throw "Release $($latest.tag_name) is missing SHA256SUMS.txt. Aborting unverified update (pass -AllowUnverified to override)."
+    } else {
+        Write-Warning "Release is missing SHA256SUMS.txt; proceeding because -AllowUnverified was set."
     }
 
     $extractDir = Join-Path $tempDir 'extracted'
+    New-Item -ItemType Directory -Force -Path $extractDir | Out-Null
+
+    # Guard against Zip Slip path traversal before extraction
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $canonicalExtractDir = [System.IO.Path]::GetFullPath($extractDir).TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
+    $zipArchive = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
+    try {
+        foreach ($entry in $zipArchive.Entries) {
+            $destPath = [System.IO.Path]::GetFullPath((Join-Path $extractDir $entry.FullName))
+            if (-not $destPath.StartsWith($canonicalExtractDir, [System.StringComparison]::OrdinalIgnoreCase)) {
+                throw "Blocked unsafe archive entry outside extraction directory: $($entry.FullName)"
+            }
+        }
+    } finally {
+        $zipArchive.Dispose()
+    }
+
     Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
 
     New-Item -ItemType Directory -Force -Path $InstallDir, (Join-Path $InstallDir 'scripts') | Out-Null

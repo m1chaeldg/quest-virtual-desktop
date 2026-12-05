@@ -383,9 +383,11 @@ pub fn evaluate_releases_json(
 pub fn spawn_android_update_check(app: &android_activity::AndroidApp) {
     use tracing::{info, warn};
 
+    // Prefer app-private internal storage so update_config.json (which may hold a GitHub token)
+    // is never placed on world-readable /sdcard external storage.
     let data_dir = app
-        .external_data_path()
-        .or_else(|| app.internal_data_path());
+        .internal_data_path()
+        .or_else(|| app.external_data_path());
     let Some(data_dir) = data_dir else {
         return;
     };
@@ -440,14 +442,16 @@ pub fn spawn_android_update_check(app: &android_activity::AndroidApp) {
                     if config.open_browser_on_update {
                         let target_url = quest_apk_url
                             .as_deref()
-                            .filter(|u| u.starts_with("https://"))
+                            .filter(|u| is_trusted_github_url(u))
                             .unwrap_or(release_url.as_str());
-                        if target_url.starts_with("https://") {
+                        if is_trusted_github_url(target_url) {
                             let _ = open_url_in_android_browser(
                                 vm_ptr as *mut jni::sys::JavaVM,
                                 activity_ptr as jni::sys::jobject,
                                 target_url,
                             );
+                        } else {
+                            warn!(url = %target_url, "Blocked opening untrusted release URL in browser");
                         }
                     }
                 }
@@ -511,7 +515,7 @@ fn fetch_https_json_via_jni(
     current_version: &str,
     token: &str,
 ) -> Result<(i32, String), String> {
-    use jni::objects::{JObject, JString, JValue};
+    use jni::objects::{JObject, JValue};
     use jni::JavaVM;
 
     let vm = unsafe { JavaVM::from_raw(vm_ptr) }.map_err(|e| e.to_string())?;
@@ -568,58 +572,75 @@ fn fetch_https_json_via_jni(
         .i()
         .map_err(|e| e.to_string())?;
 
+    const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+    let content_len = env
+        .call_method(&conn, "getContentLengthLong", "()J", &[])
+        .ok()
+        .and_then(|v| v.j().ok())
+        .unwrap_or(-1);
+    if content_len > MAX_RESPONSE_BYTES as i64 {
+        let _ = env.call_method(&conn, "disconnect", "()V", &[]);
+        return Err("GitHub Releases API response exceeded 2 MiB safety limit".to_string());
+    }
+
     let body = if (200..300).contains(&status) {
         let stream = env
             .call_method(&conn, "getInputStream", "()Ljava/io/InputStream;", &[])
             .map_err(|e| e.to_string())?
             .l()
             .map_err(|e| e.to_string())?;
-        let utf8 = env.new_string("UTF-8").map_err(|e| e.to_string())?;
-        let scanner = env
-            .new_object(
-                "java/util/Scanner",
-                "(Ljava/io/InputStream;Ljava/lang/String;)V",
-                &[JValue::Object(&stream), JValue::Object(&utf8)],
-            )
-            .map_err(|e| e.to_string())?;
-        let delim = env.new_string("\\A").map_err(|e| e.to_string())?;
-        let scanner = env
-            .call_method(
-                &scanner,
-                "useDelimiter",
-                "(Ljava/lang/String;)Ljava/util/Scanner;",
-                &[JValue::Object(&delim)],
-            )
-            .map_err(|e| e.to_string())?
-            .l()
-            .map_err(|e| e.to_string())?;
-        let has_next = env
-            .call_method(&scanner, "hasNext", "()Z", &[])
-            .map_err(|e| e.to_string())?
-            .z()
-            .map_err(|e| e.to_string())?;
-        let text = if has_next {
-            let next_obj = env
-                .call_method(&scanner, "next", "()Ljava/lang/String;", &[])
+        let jbuf = env.new_byte_array(8192).map_err(|e| e.to_string())?;
+        let mut bytes: Vec<u8> = Vec::new();
+        let mut scratch = [0i8; 8192];
+        loop {
+            let n = env
+                .call_method(&stream, "read", "([B)I", &[JValue::Object(&jbuf)])
                 .map_err(|e| e.to_string())?
-                .l()
+                .i()
                 .map_err(|e| e.to_string())?;
-            let jstr = JString::from(next_obj);
-            env.get_string(&jstr)
-                .map_err(|e| e.to_string())?
-                .to_string_lossy()
-                .into_owned()
-        } else {
-            String::new()
-        };
-        let _ = env.call_method(&scanner, "close", "()V", &[]);
-        text
+            if n <= 0 {
+                break;
+            }
+            let n_usize = n as usize;
+            let allowed = (MAX_RESPONSE_BYTES.saturating_sub(bytes.len())).min(n_usize);
+            if allowed > 0 {
+                env.get_byte_array_region(&jbuf, 0, &mut scratch[..allowed])
+                    .map_err(|e| e.to_string())?;
+                bytes.extend(scratch[..allowed].iter().map(|&b| b as u8));
+            }
+            if bytes.len() >= MAX_RESPONSE_BYTES {
+                break;
+            }
+        }
+        let _ = env.call_method(&stream, "close", "()V", &[]);
+        String::from_utf8_lossy(&bytes).into_owned()
     } else {
         String::new()
     };
 
     let _ = env.call_method(&conn, "disconnect", "()V", &[]);
     Ok((status, body))
+}
+
+/// Ensures release/APK URLs only point to trusted GitHub HTTPS hosts without userinfo spoofing.
+pub fn is_trusted_github_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    let Some(rest) = trimmed.strip_prefix("https://") else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let host = authority
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        host.as_str(),
+        "github.com" | "objects.githubusercontent.com" | "release-assets.githubusercontent.com"
+    )
 }
 
 #[cfg(target_os = "android")]

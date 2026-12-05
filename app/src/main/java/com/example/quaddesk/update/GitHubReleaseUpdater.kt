@@ -1,8 +1,9 @@
 package com.example.quaddesk.update
 
-import java.io.BufferedReader
-import java.io.InputStreamReader
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import java.net.HttpURLConnection
+import java.net.URI
 import java.net.URL
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -52,9 +53,7 @@ class GitHubReleaseUpdater {
         try {
             val statusCode = connection.responseCode
             val stream = if (statusCode in 200..299) connection.inputStream else connection.errorStream
-            val body = stream?.use { input ->
-                BufferedReader(InputStreamReader(input, Charsets.UTF_8)).readText()
-            }.orEmpty()
+            val body = stream?.use { input -> readBoundedUtf8(input, MAX_RESPONSE_BYTES) }.orEmpty()
 
             when (statusCode) {
                 in 200..299 -> {
@@ -122,6 +121,7 @@ class GitHubReleaseUpdater {
             .removePrefix("github.com/")
             .removeSuffix(".git")
             .trim('/')
+        if (cleaned.contains("..")) return null
         return if (REPO_SLUG_REGEX.matches(cleaned)) cleaned else null
     }
 
@@ -186,7 +186,7 @@ class GitHubReleaseUpdater {
             val a = assetsArr.optJSONObject(j) ?: continue
             val name = a.optString("name").trim()
             val url = a.optString("browser_download_url").trim()
-            if (name.isNotEmpty() && url.startsWith("https://")) {
+            if (name.isNotEmpty() && isTrustedGitHubUrl(url)) {
                 assets.add(
                     ReleaseAsset(
                         name = name,
@@ -201,13 +201,15 @@ class GitHubReleaseUpdater {
         val title = obj.optString("name").trim().ifEmpty { tagName.ifEmpty { "Draft Release" } }
         val publishedAt = obj.optString("published_at").takeIf { it.isNotBlank() && it != "null" }
         val createdAt = obj.optString("created_at").takeIf { it.isNotBlank() && it != "null" }
+        val rawHtmlUrl = obj.optString("html_url").trim()
+        val safeHtmlUrl = if (isTrustedGitHubUrl(rawHtmlUrl)) rawHtmlUrl else ""
 
         return GitHubReleaseInfo(
             id = obj.optLong("id", 0L),
             tagName = tagName.ifEmpty { title },
             title = title,
             body = obj.optString("body").orEmpty().trim(),
-            htmlUrl = obj.optString("html_url").trim(),
+            htmlUrl = safeHtmlUrl,
             isDraft = obj.optBoolean("draft", false),
             isPrerelease = obj.optBoolean("prerelease", false),
             timestampIso = publishedAt ?: createdAt.orEmpty(),
@@ -215,7 +217,40 @@ class GitHubReleaseUpdater {
         )
     }
 
+    private fun readBoundedUtf8(input: InputStream, maxBytes: Int): String {
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        var total = 0
+        while (true) {
+            val read = input.read(buf)
+            if (read <= 0) break
+            val allowed = (maxBytes - total).coerceAtMost(read)
+            if (allowed > 0) {
+                out.write(buf, 0, allowed)
+                total += allowed
+            }
+            if (total >= maxBytes) break
+        }
+        return out.toString(Charsets.UTF_8.name())
+    }
+
     companion object {
         private val REPO_SLUG_REGEX = Regex("""^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$""")
+        private const val MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+        private val TRUSTED_GITHUB_HOSTS = setOf(
+            "github.com",
+            "objects.githubusercontent.com",
+            "release-assets.githubusercontent.com",
+        )
+
+        fun isTrustedGitHubUrl(url: String): Boolean {
+            val trimmed = url.trim()
+            if (!trimmed.startsWith("https://")) return false
+            val uri = runCatching { URI(trimmed) }.getOrNull() ?: return false
+            if (!uri.scheme.equals("https", ignoreCase = true)) return false
+            if (uri.rawUserInfo != null) return false
+            val host = uri.host?.lowercase() ?: return false
+            return host in TRUSTED_GITHUB_HOSTS
+        }
     }
 }

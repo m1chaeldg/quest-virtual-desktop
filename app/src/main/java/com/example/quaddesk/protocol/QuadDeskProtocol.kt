@@ -598,13 +598,31 @@ object ControlWireCodec {
      * UDP broadcast beacons.
      */
     fun parseDiscoveryBeacon(payload: ByteArray, length: Int, senderIp: String): DiscoveredHost? {
-        if (length <= 0 || length > payload.size) return null
+        if (length <= 0 || length > payload.size || length > 512) return null
         val text = String(payload, 0, length, Charsets.UTF_8).trim()
         if (!text.startsWith(ProtocolConstants.DISCOVERY_MAGIC)) return null
         val parts = text.split("|")
-        val hostname = parts.getOrNull(1)?.takeIf { it.isNotBlank() } ?: "Windows-Host"
-        val controlPort = parts.getOrNull(2)?.toIntOrNull() ?: ProtocolConstants.CONTROL_TCP_PORT
-        val mediaPort = parts.getOrNull(3)?.toIntOrNull() ?: ProtocolConstants.MEDIA_UDP_PORT
+        val rawHostname = parts.getOrNull(1)
+            ?.filter { !it.isISOControl() }
+            ?.trim()
+            ?.take(64)
+            ?.takeIf { it.isNotBlank() }
+            ?: "Windows-Host"
+
+        val controlPortRaw = parts.getOrNull(2)?.trim()
+        val controlPort = if (controlPortRaw.isNullOrEmpty()) {
+            ProtocolConstants.CONTROL_TCP_PORT
+        } else {
+            controlPortRaw.toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
+        }
+
+        val mediaPortRaw = parts.getOrNull(3)?.trim()
+        val mediaPort = if (mediaPortRaw.isNullOrEmpty()) {
+            ProtocolConstants.MEDIA_UDP_PORT
+        } else {
+            mediaPortRaw.toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
+        }
+
         val monitorCount = (parts.getOrNull(4)?.toIntOrNull() ?: 1).coerceIn(1, 6)
         val codecs = parts.getOrNull(5)
             ?.split(",")
@@ -617,16 +635,40 @@ object ControlWireCodec {
             }
             ?.ifEmpty { listOf(VideoCodec.HEVC) }
             ?: listOf(VideoCodec.HEVC)
+
         val explicitHostIp = parts.getOrNull(6)?.trim()?.takeIf { it.isNotBlank() }
+        val resolvedIp = if (explicitHostIp != null && isValidUnicastIpv4(explicitHostIp)) {
+            explicitHostIp
+        } else if (isValidUnicastIpv4(senderIp.trim())) {
+            senderIp.trim()
+        } else {
+            return null
+        }
 
         return DiscoveredHost(
-            hostname = hostname,
-            ipAddress = explicitHostIp ?: senderIp,
+            hostname = rawHostname,
+            ipAddress = resolvedIp,
             controlPort = controlPort,
             mediaPort = mediaPort,
             monitorCount = monitorCount,
             supportedCodecs = codecs,
             lastSeenEpochMs = System.currentTimeMillis(),
         )
+    }
+
+    private fun isValidUnicastIpv4(ip: String): Boolean {
+        val segments = ip.split(".")
+        if (segments.size != 4) return false
+        val octets = IntArray(4)
+        for (i in 0..3) {
+            val s = segments[i]
+            if (s.isEmpty() || s.length > 3 || !s.all { it.isDigit() }) return false
+            val value = s.toIntOrNull() ?: return false
+            if (value !in 0..255) return false
+            octets[i] = value
+        }
+        // Reject unspecified (0.x.x.x), multicast (224-239), and reserved/broadcast (240-255)
+        if (octets[0] == 0 || octets[0] >= 224) return false
+        return true
     }
 }

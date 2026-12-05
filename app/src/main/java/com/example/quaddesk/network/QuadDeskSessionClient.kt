@@ -16,6 +16,7 @@ import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.SocketTimeoutException
@@ -124,6 +125,10 @@ class QuadDeskSessionClient(
         val cleanIp = hostIp.trim()
         if (cleanIp.isEmpty()) {
             _connectionState.value = ConnectionState.Error("", "Enter a valid host IPv4 address.")
+            return
+        }
+        if (controlPort !in 1..65535 || mediaPort !in 1..65535) {
+            _connectionState.value = ConnectionState.Error(cleanIp, "Control and media ports must be between 1 and 65535.")
             return
         }
 
@@ -300,7 +305,8 @@ class QuadDeskSessionClient(
                     isUsbTunnel = cleanIp == ProtocolConstants.USB_LOOPBACK_IP,
                 )
 
-                val udpJob = launch(Dispatchers.IO) { runUdpMediaLoop(udpSocket) }
+                val expectedHostAddress = tcpSocket.inetAddress
+                val udpJob = launch(Dispatchers.IO) { runUdpMediaLoop(udpSocket, expectedHostAddress) }
                 val writerJob = launch(Dispatchers.IO) { runTcpWriterLoop(dataOut) }
                 val pingJob = launch(Dispatchers.IO) { runPingLoop() }
                 val statsJob = launch(Dispatchers.Default) { runTelemetryLoop(monitors) }
@@ -439,12 +445,15 @@ class QuadDeskSessionClient(
         }
     }
 
-    private fun runUdpMediaLoop(udpSocket: DatagramSocket) {
+    private fun runUdpMediaLoop(udpSocket: DatagramSocket, expectedHostAddress: InetAddress?) {
         val buffer = ByteArray(2048)
         while (!udpSocket.isClosed) {
             try {
                 val packet = DatagramPacket(buffer, buffer.size)
                 udpSocket.receive(packet)
+                if (expectedHostAddress != null && packet.address != expectedHostAddress) {
+                    continue
+                }
                 totalUdpPackets.incrementAndGet()
 
                 val header = MediaPacketHeader.decode(packet.data, 0, packet.length) ?: continue
@@ -460,6 +469,7 @@ class QuadDeskSessionClient(
                     onAudioPacket(header.timestampUs, opus)
                 } else if (header.isVideo) {
                     val monId = header.monitorId
+                    if (monId !in 0 until MAX_TRACKED_MONITORS) continue
                     monitorBytesWindow.getOrPut(monId) { AtomicLong(0L) }.addAndGet(payloadLen.toLong())
                     val reassembler = reassemblers.getOrPut(monId) { MonitorFrameReassembler(monId) }
                     when (val outcome = reassembler.pushChunk(header, packet.data, ProtocolConstants.MEDIA_HEADER_BYTES, payloadLen)) {
@@ -538,4 +548,8 @@ class QuadDeskSessionClient(
     private fun defaultFallbackMonitors(): List<MonitorDescriptor> = listOf(
         MonitorDescriptor(0, "Display 1", 1920, 1080, 60, 0, 0, true),
     )
+
+    companion object {
+        private const val MAX_TRACKED_MONITORS = 8
+    }
 }

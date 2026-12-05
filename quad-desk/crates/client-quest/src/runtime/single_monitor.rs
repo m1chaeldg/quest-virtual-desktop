@@ -113,13 +113,15 @@ impl ActiveMonitor0Stream {
         let rx_stop = Arc::clone(&stop_flag);
         let rx_count = Arc::clone(&rendered_frames_counter);
 
+        let expected_host_ip = host_control_addr.ip();
+
         let udp_thread = std::thread::Builder::new()
             .name("quaddesk-m1-udp-rx".to_string())
             .spawn(move || {
                 let mut datagram_buf = [0u8; 2048];
                 while !rx_stop.load(Ordering::Acquire) {
-                    let len = match udp_socket.recv(&mut datagram_buf) {
-                        Ok(n) => n,
+                    let (len, src_addr) = match udp_socket.recv_from(&mut datagram_buf) {
+                        Ok(res) => res,
                         Err(ref e)
                             if e.kind() == std::io::ErrorKind::WouldBlock
                                 || e.kind() == std::io::ErrorKind::TimedOut =>
@@ -131,6 +133,9 @@ impl ActiveMonitor0Stream {
                             continue;
                         }
                     };
+                    if src_addr.ip() != expected_host_ip {
+                        continue;
+                    }
 
                     let action = {
                         let Ok(mut guard) = rx_mgr.lock() else {

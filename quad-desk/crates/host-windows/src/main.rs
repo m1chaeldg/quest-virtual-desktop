@@ -419,6 +419,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn validate_github_repo_slug(repo: &str) -> Result<String, std::io::Error> {
+    let trimmed = repo.trim();
+    let mut parts = trimmed.split('/');
+    let owner = parts.next().unwrap_or("");
+    let name = parts.next().unwrap_or("");
+    let valid_part = |s: &str| {
+        !s.is_empty()
+            && !s.contains("..")
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+    };
+    if parts.next().is_some() || !valid_part(owner) || !valid_part(name) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Invalid GitHub repository slug; expected owner/repo format",
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
 fn run_host_updater(
     repo: &str,
     channel: UpdateChannelArg,
@@ -426,23 +446,30 @@ fn run_host_updater(
     check_only: bool,
     force: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let validated_repo = validate_github_repo_slug(repo)?;
     let exe_path = std::env::current_exe()?;
     let install_dir = exe_path
         .parent()
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "Unable to determine quad-desk-host installation directory",
+            )
+        })?;
 
-    let candidates = [
-        install_dir.join("scripts").join("update-host.ps1"),
-        PathBuf::from("scripts").join("update-host.ps1"),
-        PathBuf::from("quad-desk").join("scripts").join("update-host.ps1"),
-    ];
-    let script_path = candidates.into_iter().find(|p| p.exists()).ok_or_else(|| {
-        std::io::Error::new(
+    // Only execute updater scripts located alongside the installed executable (never untrusted CWD)
+    let script_path = install_dir.join("scripts").join("update-host.ps1");
+    if !script_path.is_file() {
+        return Err(std::io::Error::new(
             std::io::ErrorKind::NotFound,
-            "update-host.ps1 not found next to quad-desk-host.exe or in scripts/",
+            format!(
+                "update-host.ps1 not found at trusted install path {}",
+                script_path.display()
+            ),
         )
-    })?;
+        .into());
+    }
 
     let resolved_token = token.or_else(|| std::env::var("GITHUB_TOKEN").ok());
     let mut cmd = std::process::Command::new("powershell");
@@ -452,14 +479,15 @@ fn run_host_updater(
         .arg("-File")
         .arg(&script_path)
         .arg("-Repo")
-        .arg(repo)
+        .arg(&validated_repo)
         .arg("-Channel")
         .arg(channel.as_str())
         .arg("-InstallDir")
         .arg(&install_dir);
 
+    // Pass token via child environment variable rather than CLI argument so it never leaks in process listings
     if let Some(t) = resolved_token.filter(|s| !s.trim().is_empty()) {
-        cmd.arg("-Token").arg(t);
+        cmd.env("GITHUB_TOKEN", t.trim());
     }
     if check_only {
         cmd.arg("-CheckOnly");
@@ -484,23 +512,30 @@ fn run_quest_updater(
     force: bool,
     sync_device_config: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let validated_repo = validate_github_repo_slug(repo)?;
     let exe_path = std::env::current_exe()?;
     let install_dir = exe_path
         .parent()
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "Unable to determine quad-desk-host installation directory",
+            )
+        })?;
 
-    let candidates = [
-        install_dir.join("scripts").join("update-quest.ps1"),
-        PathBuf::from("scripts").join("update-quest.ps1"),
-        PathBuf::from("quad-desk").join("scripts").join("update-quest.ps1"),
-    ];
-    let script_path = candidates.into_iter().find(|p| p.exists()).ok_or_else(|| {
-        std::io::Error::new(
+    // Only execute updater scripts located alongside the installed executable (never untrusted CWD)
+    let script_path = install_dir.join("scripts").join("update-quest.ps1");
+    if !script_path.is_file() {
+        return Err(std::io::Error::new(
             std::io::ErrorKind::NotFound,
-            "update-quest.ps1 not found next to quad-desk-host.exe or in scripts/",
+            format!(
+                "update-quest.ps1 not found at trusted install path {}",
+                script_path.display()
+            ),
         )
-    })?;
+        .into());
+    }
 
     let resolved_token = token.or_else(|| std::env::var("GITHUB_TOKEN").ok());
     let mut cmd = std::process::Command::new("powershell");
@@ -510,15 +545,27 @@ fn run_quest_updater(
         .arg("-File")
         .arg(&script_path)
         .arg("-Repo")
-        .arg(repo)
+        .arg(&validated_repo)
         .arg("-Channel")
         .arg(channel.as_str());
 
+    // Pass token via child environment variable rather than CLI argument so it never leaks in process listings
     if let Some(t) = resolved_token.filter(|s| !s.trim().is_empty()) {
-        cmd.arg("-Token").arg(t);
+        cmd.env("GITHUB_TOKEN", t.trim());
     }
     if let Some(s) = serial.filter(|s| !s.trim().is_empty()) {
-        cmd.arg("-Serial").arg(s);
+        let clean_serial = s.trim();
+        if !clean_serial
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Invalid ADB device serial format",
+            )
+            .into());
+        }
+        cmd.arg("-Serial").arg(clean_serial);
     }
     if check_only {
         cmd.arg("-CheckOnly");

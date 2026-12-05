@@ -554,13 +554,15 @@ impl ActiveMultiMonitorSession {
         let rx_clock = Arc::clone(&av_clock);
         let rx_stop = Arc::clone(&stop_flag);
 
+        let expected_host_ip = host_control_addr.ip();
+
         let udp_thread = std::thread::Builder::new()
             .name("quaddesk-m4-media-rx".to_string())
             .spawn(move || {
                 let mut datagram_buf = [0u8; 2048];
                 while !rx_stop.load(Ordering::Acquire) {
-                    let len = match udp_socket.recv(&mut datagram_buf) {
-                        Ok(n) => n,
+                    let (len, src_addr) = match udp_socket.recv_from(&mut datagram_buf) {
+                        Ok(res) => res,
                         Err(ref e)
                             if e.kind() == std::io::ErrorKind::WouldBlock
                                 || e.kind() == std::io::ErrorKind::TimedOut =>
@@ -572,6 +574,9 @@ impl ActiveMultiMonitorSession {
                             continue;
                         }
                     };
+                    if src_addr.ip() != expected_host_ip {
+                        continue;
+                    }
 
                     let packet = &datagram_buf[..len];
                     // Fast path: route Opus audio packets directly without locking the video table
