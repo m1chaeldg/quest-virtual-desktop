@@ -31,4 +31,6 @@ $devices | ForEach-Object { Write-Host "  $_" }
 
 & adb reverse "tcp:$ControlPort" "tcp:$ControlPort"
 Write-Host "`nTunnel active: Quest/Android 127.0.0.1:$ControlPort -> Windows 11 localhost:$ControlPort" -ForegroundColor Green
+Write-Host "Recommended: Start the Windows host with --usb-only so it binds strictly to 127.0.0.1 and disables LAN broadcasts:" -ForegroundColor Yellow
+Write-Host "  quad-desk-host-windows.exe serve --usb-only" -ForegroundColor Gray
 Write-Host "In QuadDesk on Quest 3 / Android, tap 'USB-C Quick Connect (127.0.0.1)' and enter the 6-digit Pairing PIN." -ForegroundColor Cyan

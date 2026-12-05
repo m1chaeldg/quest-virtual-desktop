@@ -1,11 +1,13 @@
 package com.example.quaddesk
 
+import com.example.quaddesk.protocol.ControlMessage
 import com.example.quaddesk.protocol.ControlWireCodec
 import com.example.quaddesk.protocol.MediaPacketHeader
 import com.example.quaddesk.protocol.MonitorFrameReassembler
 import com.example.quaddesk.protocol.PairingCrypto
 import com.example.quaddesk.protocol.ProtocolConstants
 import com.example.quaddesk.protocol.ReassemblyOutcome
+import com.example.quaddesk.protocol.SessionCrypto
 import com.example.quaddesk.update.GitHubReleaseUpdater
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -17,7 +19,7 @@ import org.junit.Test
 
 /**
  * Security verification tests covering network input validation, memory exhaustion defenses,
- * trusted URL enforcement, and pairing cryptographic invariants.
+ * trusted URL enforcement, pairing cryptographic invariants, and AES-256-GCM transport security.
  */
 class QuadDeskSecurityTest {
 
@@ -134,5 +136,106 @@ class QuadDeskSecurityTest {
         assertArrayEquals(proofA, proofB)
         assertFalse(proofA.contentEquals(wrongPin))
         assertFalse(proofA.contentEquals(wrongClient))
+    }
+
+    @Test
+    fun sessionCrypto_matchesRfc5869HkdfSha256TestVector() {
+        // Identical vector verified in Rust `quad-desk-protocol/src/crypto.rs`
+        val ikm = ByteArray(22) { 0x0B }
+        val salt = ByteArray(13) { it.toByte() }
+        val info = ByteArray(10) { (0xF0 + it).toByte() }
+
+        val prk = SessionCrypto.hkdfExtract(salt, ikm)
+        assertEquals(
+            "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5",
+            PairingCrypto.toHex(prk),
+        )
+        val okm = SessionCrypto.hkdfExpand(prk, info, 42)
+        assertEquals(
+            "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865",
+            PairingCrypto.toHex(okm),
+        )
+    }
+
+    @Test
+    fun sessionCrypto_ecdhP256AndControlAead_encryptsAndBlocksTamperReplayAndPlaintext() {
+        val clientKp = SessionCrypto.generateEphemeralKeyPair()
+        val hostKp = SessionCrypto.generateEphemeralKeyPair()
+
+        val clientFrame = SessionCrypto.encodeKeyExchangeFrame(clientKp.publicKeySec1, clientKp.salt)
+        val hostFrame = SessionCrypto.encodeKeyExchangeFrame(hostKp.publicKeySec1, hostKp.salt)
+
+        val clientPayload = SessionCrypto.decodeKeyExchangeBody(clientFrame.copyOfRange(4, clientFrame.size))
+        val hostPayload = SessionCrypto.decodeKeyExchangeBody(hostFrame.copyOfRange(4, hostFrame.size))
+        assertNotNull(clientPayload)
+        assertNotNull(hostPayload)
+
+        val clientCipher = SessionCrypto.deriveClientSession(clientKp, hostPayload!!)
+        val hostCipher = SessionCrypto.deriveServerSession(hostKp, clientPayload!!)
+        assertArrayEquals(clientCipher.channelBinding, hostCipher.channelBinding)
+
+        // Encrypt a sensitive clipboard control frame (client -> host)
+        val plainBody = ControlWireCodec.encodeBody(ControlMessage.ClipboardUpdate(1, "secret-token-123"))
+        val encBody = clientCipher.encryptControlBody(plainBody)
+        assertEquals(ProtocolConstants.OP_ENCRYPTED_FRAME, encBody[0])
+
+        // Host decrypts cleanly
+        val decBody = hostCipher.decryptControlBody(encBody)
+        assertNotNull(decBody)
+        assertArrayEquals(plainBody, decBody)
+
+        // Replay of the exact same encrypted control frame is strictly rejected
+        assertNull(hostCipher.decryptControlBody(encBody))
+
+        // Tampered ciphertext fails AES-256-GCM authentication
+        val encBody2 = clientCipher.encryptControlBody(plainBody)
+        val tampered = encBody2.copyOf()
+        tampered[12] = (tampered[12].toInt() xor 0xFF).toByte()
+        assertNull(hostCipher.decryptControlBody(tampered))
+
+        // Unencrypted plaintext control frame downgrade is rejected
+        assertNull(hostCipher.decryptControlBody(plainBody))
+
+        // Reverse direction (host -> client) uses independent key & nonce direction
+        val s2cPlain = ControlWireCodec.encodeBody(ControlMessage.Pong(100L, 200L))
+        val s2cEnc = hostCipher.encryptControlBody(s2cPlain)
+        assertArrayEquals(s2cPlain, clientCipher.decryptControlBody(s2cEnc))
+    }
+
+    @Test
+    fun sessionCrypto_udpMediaAead_acceptsOutOfOrderAndRejectsReplaysAndPlaintext() {
+        val clientKp = SessionCrypto.generateEphemeralKeyPair()
+        val hostKp = SessionCrypto.generateEphemeralKeyPair()
+
+        val clientPayload = SessionCrypto.KeyExchangePayload(clientKp.publicKeySec1, clientKp.salt)
+        val hostPayload = SessionCrypto.KeyExchangePayload(hostKp.publicKeySec1, hostKp.salt)
+
+        val clientCipher = SessionCrypto.deriveClientSession(clientKp, hostPayload)
+        val hostCipher = SessionCrypto.deriveServerSession(hostKp, clientPayload)
+
+        val hdr1 = MediaPacketHeader(0, 0, ProtocolConstants.FLAG_IDR_KEYFRAME, 0, 1L, 0, 1, 1000L).encode() + byteArrayOf(1, 2, 3)
+        val hdr2 = MediaPacketHeader(0, 0, ProtocolConstants.FLAG_END_OF_FRAME, 0, 2L, 0, 1, 2000L).encode() + byteArrayOf(4, 5, 6)
+
+        val enc1 = hostCipher.encryptMediaDatagram(hdr1)
+        val enc2 = hostCipher.encryptMediaDatagram(hdr2)
+
+        // Out-of-order delivery (packet 2 arrives before packet 1) succeeds
+        assertArrayEquals(hdr2, clientCipher.decryptMediaDatagram(enc2))
+        assertArrayEquals(hdr1, clientCipher.decryptMediaDatagram(enc1))
+
+        // Duplicate / replayed datagram is strictly rejected by 64-packet sliding window
+        assertNull(clientCipher.decryptMediaDatagram(enc1))
+        assertNull(clientCipher.decryptMediaDatagram(enc2))
+
+        // Plaintext unencrypted UDP media datagram is rejected
+        assertNull(clientCipher.decryptMediaDatagram(hdr1))
+
+        // Tampered ciphertext byte is rejected before updating replay state
+        val enc3 = hostCipher.encryptMediaDatagram(hdr1)
+        val badEnc3 = enc3.copyOf()
+        badEnc3[badEnc3.size - 1] = (badEnc3[badEnc3.size - 1].toInt() xor 0x01).toByte()
+        assertNull(clientCipher.decryptMediaDatagram(badEnc3))
+        // Legitimate enc3 still succeeds after rejecting the forged copy
+        assertArrayEquals(hdr1, clientCipher.decryptMediaDatagram(enc3))
     }
 }

@@ -29,6 +29,7 @@ object ProtocolConstants {
     const val OP_PAIR_CHALLENGE: Byte = 0x03
     const val OP_PAIR_AUTH: Byte = 0x04
     const val OP_PAIR_RESULT: Byte = 0x05
+    const val OP_KEY_EXCHANGE: Byte = 0x06
     const val OP_POINTER_EVENT: Byte = 0x10
     const val OP_KEY_EVENT: Byte = 0x11
     const val OP_REQUEST_KEYFRAME: Byte = 0x12
@@ -36,6 +37,7 @@ object ProtocolConstants {
     const val OP_CLIPBOARD_UPDATE: Byte = 0x14
     const val OP_PING: Byte = 0x20
     const val OP_PONG: Byte = 0x21
+    const val OP_ENCRYPTED_FRAME: Byte = 0x7E
 
     const val MAX_CLIPBOARD_BYTES = 64 * 1024
     const val USB_LOOPBACK_IP = "127.0.0.1"
@@ -291,7 +293,14 @@ sealed interface ControlMessage {
 
 object ControlWireCodec {
     fun encodeFrame(msg: ControlMessage): ByteArray {
-        val body = when (msg) {
+        val body = encodeBody(msg)
+        return ByteBuffer.allocate(4 + body.size).order(ByteOrder.LITTLE_ENDIAN).apply {
+            putInt(body.size)
+            put(body)
+        }.array()
+    }
+
+    fun encodeBody(msg: ControlMessage): ByteArray = when (msg) {
             is ControlMessage.HandshakeRequest -> {
                 ByteBuffer.allocate(7).order(ByteOrder.LITTLE_ENDIAN).apply {
                     put(ProtocolConstants.OP_HANDSHAKE_REQ)
@@ -441,12 +450,6 @@ object ControlWireCodec {
                 }.array()
             }
         }
-
-        return ByteBuffer.allocate(4 + body.size).order(ByteOrder.LITTLE_ENDIAN).apply {
-            putInt(body.size)
-            put(body)
-        }.array()
-    }
 
     fun decodeBody(body: ByteArray): ControlMessage? {
         if (body.isEmpty()) return null

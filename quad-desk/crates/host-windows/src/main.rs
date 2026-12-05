@@ -112,6 +112,10 @@ enum Commands {
         /// Opt-in flag to disable PIN pairing on trusted private lab networks.
         #[arg(long, default_value_t = false)]
         open_lan: bool,
+
+        /// Bind strictly to loopback (127.0.0.1) and disable UDP :9940 LAN broadcasts for wired USB-C ADB sessions.
+        #[arg(long, default_value_t = false)]
+        usb_only: bool,
     },
 
     /// Enumerate all active Windows 11 IDXGIOutput monitors and virtual screen bounding rectangles.
@@ -283,6 +287,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             no_audio,
             pin,
             open_lan,
+            usb_only,
         } => {
             run_full_host_daemon(
                 codec.into(),
@@ -298,6 +303,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 !no_audio,
                 pin,
                 !open_lan,
+                usb_only,
             )?;
         }
 
@@ -890,6 +896,7 @@ fn run_full_host_daemon(
     enable_audio: bool,
     custom_pin: Option<String>,
     require_pairing: bool,
+    usb_only: bool,
 ) -> Result<(), HostError> {
     let initial_raw = enumerate_display_topology(1)?;
     let initial = filter_topology_for_monitor(&initial_raw, only_monitor);
@@ -911,7 +918,7 @@ fn run_full_host_daemon(
     }
 
     let shared = Arc::new(HostSessionShared::new(initial.clone(), codec, pairing));
-    let mut net_server = HostNetworkServer::start(hostname, Arc::clone(&shared))?;
+    let mut net_server = HostNetworkServer::start(hostname, Arc::clone(&shared), usb_only)?;
 
     let (_watcher, topo_rx) = DisplayChangeWatcher::spawn(initial_raw)?;
     let (mut capture_mgr, cap_rx) = CaptureManager::new(CaptureConfig {
@@ -948,7 +955,8 @@ fn run_full_host_daemon(
         fps,
         only_monitor = ?only_monitor,
         audio_enabled = audio_session.is_some(),
-        "QuadDesk Windows 11 Host Daemon LIVE — Discovery UDP:9940 | Control/SendInput TCP:9941 | Media UDP:9942"
+        usb_only,
+        "QuadDesk Windows 11 Host Daemon LIVE (AES-256-GCM encrypted) — Control TCP:9941 | Media UDP:9942"
     );
 
     let mut last_report = Instant::now();

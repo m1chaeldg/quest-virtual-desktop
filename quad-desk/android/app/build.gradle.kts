@@ -33,7 +33,11 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
             // Uses release keystore when KEYSTORE_PATH is provided in CI; falls back to debug
             // signing automatically for local builds and unconfigured forks.
             val releaseKeystorePath = System.getenv("KEYSTORE_PATH")

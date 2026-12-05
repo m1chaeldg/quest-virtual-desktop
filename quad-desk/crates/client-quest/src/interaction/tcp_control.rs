@@ -9,8 +9,9 @@ use std::time::Duration;
 
 use quad_desk_protocol::{
     compute_pin_proof, compute_token_proof, read_length_prefixed_body, write_all_flush,
-    CompactControlPacket, HandshakeMonitorInfo, PairStatus, SpatialQuadLayout, VideoCodec,
-    MEDIA_UDP_PORT, PAIR_TOKEN_BYTES,
+    CompactControlPacket, EphemeralP256KeyPair, HandshakeMonitorInfo, KeyExchangePayload,
+    MediaCipher, PairStatus, SessionCipher, SpatialQuadLayout, VideoCodec, MEDIA_UDP_PORT,
+    PAIR_TOKEN_BYTES,
 };
 
 use crate::error::ClientError;
@@ -21,6 +22,8 @@ pub struct PairingCredentials {
     pub client_id: String,
     pub saved_token: Option<[u8; PAIR_TOKEN_BYTES]>,
     pub pin_code: Option<String>,
+    /// When set, the host's `PairChallenge.host_id` must match this expected trusted host ID.
+    pub expected_host_id: Option<String>,
 }
 
 /// Negotiated session metadata returned by the Windows 11 host during TCP `:9941` handshake.
@@ -35,15 +38,17 @@ pub struct NegotiatedHostSession {
     pub host_id: Option<String>,
 }
 
-/// TCP `:9941` control & input channel connection to `host-windows`.
+/// Encrypted TCP `:9941` control & input channel connection to `host-windows`.
 pub struct QuestControlClient {
     stream: TcpStream,
+    cipher: SessionCipher,
     clipboard_seq: u32,
 }
 
 impl QuestControlClient {
-    /// Connects to the Windows 11 host on TCP `:9941` (`TCP_NODELAY`), transparently satisfies
-    /// any `PairChallenge` using saved token or 6-digit PIN, and completes codec/monitor handshake.
+    /// Connects to the Windows 11 host on TCP `:9941` (`TCP_NODELAY`), establishes AES-256-GCM
+    /// session keys via ephemeral P-256 ECDH, transparently satisfies any `PairChallenge` using
+    /// saved token or 6-digit PIN, and completes codec/monitor handshake.
     pub fn connect_and_handshake(
         host_control_addr: SocketAddr,
         preferred_codec: VideoCodec,
@@ -59,6 +64,7 @@ impl QuestControlClient {
                 client_id: "quest3-openxr".to_string(),
                 saved_token: None,
                 pin_code: None,
+                expected_host_id: None,
             },
         )
     }
@@ -76,7 +82,26 @@ impl QuestControlClient {
         let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
         let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
 
-        let req = CompactControlPacket::HandshakeRequest {
+        // 1. Ephemeral P-256 ECDH key exchange + HKDF-SHA256 AES-256-GCM session derivation
+        let client_kp = EphemeralP256KeyPair::generate();
+        let kex_frame = client_kp.encode_key_exchange_frame();
+        write_all_flush(&mut stream, &kex_frame)
+            .map_err(|e| ClientError::Android(format!("TCP key exchange write: {e}")))?;
+
+        let host_kex_body = read_length_prefixed_body(&mut stream)
+            .map_err(|e| ClientError::Android(format!("TCP key exchange read: {e}")))?
+            .ok_or_else(|| {
+                ClientError::Android("empty or oversized key exchange frame from host".to_string())
+            })?;
+        let host_kex = KeyExchangePayload::decode_body(&host_kex_body).ok_or_else(|| {
+            ClientError::Android("invalid or unsupported key exchange frame from host".to_string())
+        })?;
+        let mut cipher = client_kp
+            .derive_session(&host_kex, false)
+            .map_err(|e| ClientError::Android(format!("ECDH session key derivation failed: {e}")))?;
+
+        // 2. Send encrypted HandshakeRequest
+        let req_pkt = CompactControlPacket::HandshakeRequest {
             preferred_codec,
             client_udp_port: if client_udp_port == 0 {
                 MEDIA_UDP_PORT
@@ -85,8 +110,10 @@ impl QuestControlClient {
             },
             max_monitors,
             audio_opus_enabled: true,
-        }
-        .encode_framed();
+        };
+        let req = cipher
+            .encrypt_control_frame(&req_pkt.encode_body())
+            .map_err(|e| ClientError::Android(format!("encrypt HandshakeRequest: {e}")))?;
         write_all_flush(&mut stream, &req)
             .map_err(|e| ClientError::Android(format!("TCP handshake write: {e}")))?;
 
@@ -94,11 +121,16 @@ impl QuestControlClient {
         let mut host_id: Option<String> = None;
 
         let session = loop {
-            let body = read_length_prefixed_body(&mut stream)
+            let encrypted_body = read_length_prefixed_body(&mut stream)
                 .map_err(|e| ClientError::Android(format!("TCP handshake read: {e}")))?
                 .ok_or_else(|| {
                     ClientError::Android("empty or oversized control frame from host".to_string())
                 })?;
+            let body = cipher.decrypt_control_body(&encrypted_body).ok_or_else(|| {
+                ClientError::Android(
+                    "rejected unencrypted, tampered, or replayed control frame from host".to_string(),
+                )
+            })?;
             let packet = CompactControlPacket::decode_body(&body).ok_or_else(|| {
                 ClientError::Android("invalid control packet from host".to_string())
             })?;
@@ -109,6 +141,13 @@ impl QuestControlClient {
                     host_id: h_id,
                     ..
                 } => {
+                    if let Some(ref expected) = credentials.expected_host_id {
+                        if h_id != *expected {
+                            return Err(ClientError::Android(format!(
+                                "Host identity mismatch: expected '{expected}', got '{h_id}'"
+                            )));
+                        }
+                    }
                     host_id = Some(h_id);
                     let client_id = if credentials.client_id.trim().is_empty() {
                         "quest3-openxr"
@@ -125,11 +164,13 @@ impl QuestControlClient {
                         ));
                     };
 
-                    let auth = CompactControlPacket::PairAuth {
+                    let auth_pkt = CompactControlPacket::PairAuth {
                         client_id: client_id.to_string(),
                         hmac_proof: proof,
-                    }
-                    .encode_framed();
+                    };
+                    let auth = cipher
+                        .encrypt_control_frame(&auth_pkt.encode_body())
+                        .map_err(|e| ClientError::Android(format!("encrypt PairAuth: {e}")))?;
                     write_all_flush(&mut stream, &auth)
                         .map_err(|e| ClientError::Android(format!("TCP PairAuth write: {e}")))?;
                 }
@@ -177,16 +218,26 @@ impl QuestControlClient {
         Ok((
             Self {
                 stream,
+                cipher,
                 clipboard_seq: 1,
             },
             session,
         ))
     }
 
-    /// Sends any `CompactControlPacket` (`PointerEvent`, `KeyEvent`, `ClipboardUpdate`,
+    /// Returns a dedicated AES-256-GCM UDP media cipher sharing the negotiated session key
+    /// so the UDP media receiver thread can decrypt datagrams without locking TCP control.
+    pub fn clone_media_cipher(&self) -> MediaCipher {
+        self.cipher.clone_media_cipher()
+    }
+
+    /// Encrypts and sends any `CompactControlPacket` (`PointerEvent`, `KeyEvent`, `ClipboardUpdate`,
     /// `RequestKeyframe`, `LayoutUpdate`, `Ping`) immediately over the `TCP_NODELAY` control channel.
     pub fn send_packet(&mut self, packet: &CompactControlPacket) -> Result<(), ClientError> {
-        let framed = packet.encode_framed();
+        let framed = self
+            .cipher
+            .encrypt_control_frame(&packet.encode_body())
+            .map_err(|e| ClientError::Android(format!("TCP control encrypt failed: {e}")))?;
         write_all_flush(&mut self.stream, &framed)
             .map_err(|e| ClientError::Android(format!("TCP control send failed: {e}")))
     }
@@ -209,10 +260,13 @@ impl QuestControlClient {
         })
     }
 
-    /// Non-blocking poll for incoming host control packets (e.g., `ClipboardUpdate`, `Pong`).
+    /// Non-blocking poll for incoming encrypted host control packets (e.g., `ClipboardUpdate`, `Pong`).
     pub fn poll_incoming(&mut self) -> Option<CompactControlPacket> {
         match read_length_prefixed_body(&mut self.stream) {
-            Ok(Some(body)) => CompactControlPacket::decode_body(&body),
+            Ok(Some(encrypted_body)) => {
+                let plain = self.cipher.decrypt_control_body(&encrypted_body)?;
+                CompactControlPacket::decode_body(&plain)
+            }
             _ => None,
         }
     }

@@ -15,15 +15,18 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use android_activity::{AndroidApp, MainEvent, PollEvent};
-use quad_desk_protocol::{HandshakeMonitorInfo, SpatialQuadLayout, VideoCodec, MEDIA_UDP_PORT};
+use quad_desk_protocol::{
+    HandshakeMonitorInfo, SpatialQuadLayout, VideoCodec, CONTROL_TCP_PORT, MEDIA_UDP_PORT,
+};
 use tracing::{error, info, warn};
 
 use crate::compositor::{
     BlendModePreference, CompositorFrameLoop, MonitorLayerSurface, QuestPassthrough,
 };
 use crate::error::ClientError;
-use crate::interaction::QuestControlClient;
-use crate::net::discover_windows_host;
+use crate::interaction::{PairingCredentials, QuestControlClient};
+use crate::net::discover_windows_hosts;
+use crate::runtime::HostLayoutStore;
 use crate::video::{
     MonitorDecodeSpec, MultiMonitorDecodeManager, VideoIngressAction, ZeroCopyMonitorSurface,
 };
@@ -43,6 +46,8 @@ impl ActiveMonitor0Stream {
         xr_instance: &QuestXrInstance,
         session: &QuestVulkanSession,
         host_control_addr: SocketAddr,
+        credentials: &PairingCredentials,
+        host_store: Option<&mut HostLayoutStore>,
     ) -> Result<Self, ClientError> {
         // 1. Bind local UDP :9942 media receiver before TCP handshake so we never miss the first IDR
         let udp_socket = UdpSocket::bind(SocketAddr::from(([0, 0, 0, 0], MEDIA_UDP_PORT)))
@@ -54,13 +59,22 @@ impl ActiveMonitor0Stream {
             .unwrap_or(MEDIA_UDP_PORT);
         let _ = udp_socket.set_read_timeout(Some(Duration::from_millis(15)));
 
-        // 2. TCP :9941 handshake negotiating HEVC + Monitor 0 geometry
-        let (control_client, negotiated) = QuestControlClient::connect_and_handshake(
+        // 2. Encrypted TCP :9941 handshake negotiating HEVC + Monitor 0 geometry
+        let (control_client, negotiated) = QuestControlClient::connect_with_credentials(
             host_control_addr,
             VideoCodec::Hevc,
             local_udp_port,
             1,
+            credentials,
         )?;
+        if let (Some(store), Some(tok), Some(h_id)) = (
+            host_store,
+            negotiated.issued_token,
+            negotiated.host_id.as_deref(),
+        ) {
+            store.save_pairing_token(h_id, tok);
+        }
+        let mut media_cipher = control_client.clone_media_cipher();
 
         let mon0 = negotiated
             .monitors
@@ -107,7 +121,7 @@ impl ActiveMonitor0Stream {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let rendered_frames_counter = Arc::new(AtomicU64::new(0));
 
-        // 3. Dedicated UDP :9942 ingress thread -> FrameReassembler -> AMediaCodec -> XrSwapchain
+        // 3. Dedicated AES-256-GCM authenticated UDP :9942 ingress thread -> FrameReassembler -> AMediaCodec -> XrSwapchain
         let rx_mgr = Arc::clone(&decode_mgr);
         let rx_ctrl = Arc::clone(&control);
         let rx_stop = Arc::clone(&stop_flag);
@@ -137,11 +151,16 @@ impl ActiveMonitor0Stream {
                         continue;
                     }
 
+                    // Strictly require authenticated AES-256-GCM "QDE1" encryption + anti-replay
+                    let Some(plain) = media_cipher.decrypt_datagram(&datagram_buf[..len]) else {
+                        continue;
+                    };
+
                     let action = {
                         let Ok(mut guard) = rx_mgr.lock() else {
                             continue;
                         };
-                        match guard.push_udp_datagram(&datagram_buf[..len]) {
+                        match guard.push_udp_datagram(&plain) {
                             Ok(a) => a,
                             Err(e) => {
                                 warn!(error = %e, "AMediaCodec zero-copy decode error");
@@ -227,13 +246,19 @@ impl SingleMonitorQuestRuntime {
             BlendModePreference::Opaque,
         );
 
+        let mut host_store = app
+            .internal_data_path()
+            .map(|dir| HostLayoutStore::load(dir.join("quaddesk_hosts.txt")));
         let mut active_stream: Option<ActiveMonitor0Stream> = None;
         let mut last_discovery_attempt = Instant::now() - Duration::from_secs(10);
         let mut last_fps_log = Instant::now();
         let mut last_frame_total: u64 = 0;
         let mut should_exit = false;
 
-        info!("Entering Milestone 1 OpenXR frame loop (Layer 0 Passthrough + Layer 1 Monitor 0 Quad)");
+        info!(
+            paired_hosts = host_store.as_ref().map_or(0, HostLayoutStore::trusted_host_count),
+            "Entering Milestone 1 OpenXR frame loop (Layer 0 Passthrough + Layer 1 Monitor 0 Quad)"
+        );
 
         while !should_exit {
             // 1. Pump Android NativeActivity lifecycle events
@@ -257,30 +282,73 @@ impl SingleMonitorQuestRuntime {
                 }
             }
 
-            // 3. Auto-discover Windows 11 host on UDP :9940 when not yet connected
+            // 3. Auto-connect ONLY to USB-C ADB loopback (127.0.0.1) or previously paired LAN hosts
             if active_stream.is_none() && last_discovery_attempt.elapsed() >= Duration::from_secs(2)
             {
                 last_discovery_attempt = Instant::now();
-                match discover_windows_host(Duration::from_millis(250)) {
-                    Ok(Some(endpoint)) => {
-                        info!(
-                            hostname = %endpoint.hostname,
-                            control = %endpoint.control_addr,
-                            "Discovered Windows 11 QuadDesk host; starting Monitor 0 stream"
-                        );
-                        match ActiveMonitor0Stream::connect_and_start(
-                            xr_instance,
-                            &session,
-                            endpoint.control_addr,
-                        ) {
-                            Ok(stream) => active_stream = Some(stream),
-                            Err(err) => {
-                                warn!(error = %err, "Failed to start Monitor 0 zero-copy stream");
+
+                let usb_addr = SocketAddr::from(([127, 0, 0, 1], CONTROL_TCP_PORT));
+                let usb_creds = PairingCredentials {
+                    client_id: "quest3-openxr".to_string(),
+                    saved_token: None,
+                    pin_code: None,
+                    expected_host_id: None,
+                };
+                if let Ok(stream) = ActiveMonitor0Stream::connect_and_start(
+                    xr_instance,
+                    &session,
+                    usb_addr,
+                    &usb_creds,
+                    host_store.as_mut(),
+                ) {
+                    info!(control = %usb_addr, "Connected over trusted USB-C loopback tunnel");
+                    active_stream = Some(stream);
+                } else {
+                    match discover_windows_hosts(Duration::from_millis(250)) {
+                        Ok(endpoints) => {
+                            for endpoint in endpoints {
+                                let creds = match host_store.as_ref() {
+                                    Some(store) => store.auto_connect_credentials_for(
+                                        endpoint.control_addr,
+                                        &endpoint.hostname,
+                                    ),
+                                    None if endpoint.control_addr.ip().is_loopback() => {
+                                        Some(usb_creds.clone())
+                                    }
+                                    None => None,
+                                };
+                                let Some(creds) = creds else {
+                                    warn!(
+                                        hostname = %endpoint.hostname,
+                                        control = %endpoint.control_addr,
+                                        "Ignoring unpaired LAN host beacon; only previously paired hosts or USB-C loopback (127.0.0.1) may auto-connect"
+                                    );
+                                    continue;
+                                };
+                                info!(
+                                    hostname = %endpoint.hostname,
+                                    control = %endpoint.control_addr,
+                                    "Connecting to paired Windows 11 QuadDesk host; starting Monitor 0 stream"
+                                );
+                                match ActiveMonitor0Stream::connect_and_start(
+                                    xr_instance,
+                                    &session,
+                                    endpoint.control_addr,
+                                    &creds,
+                                    host_store.as_mut(),
+                                ) {
+                                    Ok(stream) => {
+                                        active_stream = Some(stream);
+                                        break;
+                                    }
+                                    Err(err) => {
+                                        warn!(error = %err, "Failed to start Monitor 0 zero-copy stream");
+                                    }
+                                }
                             }
                         }
+                        Err(err) => warn!(error = %err, "Host discovery probe failed"),
                     }
-                    Ok(None) => {}
-                    Err(err) => warn!(error = %err, "Host discovery probe failed"),
                 }
             }
 

@@ -73,6 +73,47 @@ impl HostLayoutStore {
         self.records.get(host_id).and_then(|r| r.pairing_token)
     }
 
+    pub fn is_trusted_host(&self, host_id: &str) -> bool {
+        self.pairing_token(host_id).is_some()
+    }
+
+    pub fn trusted_host_count(&self) -> usize {
+        self.records
+            .values()
+            .filter(|r| r.pairing_token.is_some())
+            .count()
+    }
+
+    /// Evaluates whether the Quest 3 client may auto-connect to a discovered endpoint.
+    ///
+    /// Permits automatic connections ONLY to:
+    /// 1. Local USB-C ADB loopback (`127.0.0.1` / `::1`), OR
+    /// 2. A LAN host that was previously paired and has a saved 32-byte token in `HostLayoutStore`.
+    ///
+    /// Unpaired LAN UDP broadcast beacons are strictly rejected so a rogue device on shared Wi-Fi
+    /// cannot hijack the Quest 3 client.
+    pub fn auto_connect_credentials_for(
+        &self,
+        control_addr: std::net::SocketAddr,
+        hostname: &str,
+    ) -> Option<crate::interaction::PairingCredentials> {
+        let saved_token = self.pairing_token(hostname);
+        if control_addr.ip().is_loopback() {
+            return Some(crate::interaction::PairingCredentials {
+                client_id: "quest3-openxr".to_string(),
+                saved_token,
+                pin_code: None,
+                expected_host_id: saved_token.map(|_| hostname.to_string()),
+            });
+        }
+        saved_token.map(|token| crate::interaction::PairingCredentials {
+            client_id: "quest3-openxr".to_string(),
+            saved_token: Some(token),
+            pin_code: None,
+            expected_host_id: Some(hostname.to_string()),
+        })
+    }
+
     pub fn saved_layouts(&self, host_id: &str) -> Option<&[SpatialQuadLayout]> {
         self.records
             .get(host_id)
@@ -119,7 +160,13 @@ impl HostLayoutStore {
                 ));
             }
         }
-        std::fs::write(&self.path, out)
+        std::fs::write(&self.path, out)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o600));
+        }
+        Ok(())
     }
 }
 
@@ -148,6 +195,30 @@ mod tests {
 
         let reloaded = HostLayoutStore::load(&tmp);
         assert_eq!(reloaded.pairing_token("WIN11-MAIN"), Some([0x5Au8; 32]));
+        assert!(reloaded.is_trusted_host("WIN11-MAIN"));
+        assert!(!reloaded.is_trusted_host("ROGUE-LAPTOP"));
+
+        // Auto-connect policy: reject unpaired LAN beacons, allow paired LAN host and USB loopback
+        let lan_rogue: std::net::SocketAddr = "192.168.1.99:9941".parse().unwrap();
+        assert!(reloaded
+            .auto_connect_credentials_for(lan_rogue, "ROGUE-LAPTOP")
+            .is_none());
+
+        let lan_trusted: std::net::SocketAddr = "192.168.1.42:9941".parse().unwrap();
+        let trusted_creds = reloaded
+            .auto_connect_credentials_for(lan_trusted, "WIN11-MAIN")
+            .expect("previously paired LAN host must be allowed");
+        assert_eq!(trusted_creds.saved_token, Some([0x5Au8; 32]));
+        assert_eq!(
+            trusted_creds.expected_host_id.as_deref(),
+            Some("WIN11-MAIN")
+        );
+
+        let usb_loopback: std::net::SocketAddr = "127.0.0.1:9941".parse().unwrap();
+        assert!(reloaded
+            .auto_connect_credentials_for(usb_loopback, "WIN11-USB")
+            .is_some());
+
         let layouts = reloaded.saved_layouts("WIN11-MAIN").unwrap();
         assert_eq!(layouts.len(), 1);
         assert!(layouts[0].curved_cylinder);

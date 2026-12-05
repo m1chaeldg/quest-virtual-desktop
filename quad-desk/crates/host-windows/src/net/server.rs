@@ -12,8 +12,9 @@ use std::time::{Duration, Instant};
 
 use quad_desk_protocol::{
     build_default_arc_layout, handshake_monitors_from_topology, read_length_prefixed_body,
-    write_all_flush, CompactControlPacket, DiscoveryBeacon, DisplayTopologySnapshot, PairStatus,
-    VideoCodec, CONTROL_TCP_PORT, DISCOVERY_UDP_PORT, MEDIA_UDP_PORT,
+    write_all_flush, CompactControlPacket, DiscoveryBeacon, DisplayTopologySnapshot,
+    EphemeralP256KeyPair, KeyExchangePayload, MediaCipher, PairStatus, SessionCipher, VideoCodec,
+    CONTROL_TCP_PORT, DISCOVERY_UDP_PORT, MEDIA_UDP_PORT,
 };
 use tracing::{info, warn};
 
@@ -27,6 +28,7 @@ use crate::net::auth::{HostPairingManager, MAX_PAIR_ATTEMPTS_PER_CONN};
 pub struct HostSessionShared {
     pub topology: Mutex<DisplayTopologySnapshot>,
     pub active_client_udp: Mutex<Option<SocketAddr>>,
+    pub active_media_cipher: Mutex<Option<MediaCipher>>,
     pub pending_idr_monitors: Mutex<Vec<u8>>,
     pub negotiated_codec: Mutex<VideoCodec>,
     pub pairing: Arc<HostPairingManager>,
@@ -41,6 +43,7 @@ impl HostSessionShared {
         Self {
             topology: Mutex::new(initial_topology),
             active_client_udp: Mutex::new(None),
+            active_media_cipher: Mutex::new(None),
             pending_idr_monitors: Mutex::new(Vec::new()),
             negotiated_codec: Mutex::new(default_codec),
             pairing,
@@ -77,30 +80,41 @@ impl HostNetworkServer {
     pub fn start(
         hostname: String,
         shared: Arc<HostSessionShared>,
+        usb_only: bool,
     ) -> Result<Self, HostError> {
         let stop_flag = Arc::new(AtomicBool::new(false));
 
-        let udp_media_socket = UdpSocket::bind("0.0.0.0:0")?;
+        let udp_bind_addr = if usb_only { "127.0.0.1:0" } else { "0.0.0.0:0" };
+        let udp_media_socket = UdpSocket::bind(udp_bind_addr)?;
         udp_media_socket.set_nonblocking(true)?;
 
-        // 1. Spawn UDP 9940 Discovery Broadcaster & Probe Responder
-        let disc_stop = Arc::clone(&stop_flag);
-        let disc_shared = Arc::clone(&shared);
-        let disc_host = hostname.clone();
-        let discovery_thread = std::thread::Builder::new()
-            .name("quaddesk-udp-discovery".to_string())
-            .spawn(move || {
-                run_discovery_broadcaster(disc_host, disc_shared, disc_stop);
-            })
-            .map_err(|e| HostError::Win32(format!("spawn discovery thread: {e}")))?;
+        // 1. Spawn UDP 9940 Discovery Broadcaster & Probe Responder (disabled in --usb-only mode)
+        let discovery_thread = if usb_only {
+            info!(
+                "USB-only loopback mode active: LAN UDP :{} discovery disabled; binding strictly to 127.0.0.1",
+                DISCOVERY_UDP_PORT
+            );
+            None
+        } else {
+            let disc_stop = Arc::clone(&stop_flag);
+            let disc_shared = Arc::clone(&shared);
+            let disc_host = hostname.clone();
+            let handle = std::thread::Builder::new()
+                .name("quaddesk-udp-discovery".to_string())
+                .spawn(move || {
+                    run_discovery_broadcaster(disc_host, disc_shared, disc_stop);
+                })
+                .map_err(|e| HostError::Win32(format!("spawn discovery thread: {e}")))?;
+            Some(handle)
+        };
 
-        // 2. Spawn TCP 9941 Control & SendInput Server
+        // 2. Spawn TCP 9941 Encrypted Control & SendInput Server
         let tcp_stop = Arc::clone(&stop_flag);
         let tcp_shared = Arc::clone(&shared);
         let tcp_thread = std::thread::Builder::new()
             .name("quaddesk-tcp-control".to_string())
             .spawn(move || {
-                run_tcp_control_server(tcp_shared, tcp_stop);
+                run_tcp_control_server(tcp_shared, tcp_stop, usb_only);
             })
             .map_err(|e| HostError::Win32(format!("spawn tcp control thread: {e}")))?;
 
@@ -108,15 +122,24 @@ impl HostNetworkServer {
             stop_flag,
             udp_media_socket,
             shared,
-            discovery_thread: Some(discovery_thread),
+            discovery_thread,
             tcp_thread: Some(tcp_thread),
         })
     }
 
-    /// Sends an MTU-safe video or Opus audio datagram over UDP to the connected Quest client.
+    /// Encrypts and sends an MTU-safe video or Opus audio datagram over UDP to the connected client.
+    /// Never transmits plaintext media if no authenticated session cipher is active.
     pub fn send_media_datagram(&self, datagram: &[u8]) {
         if let Some(target) = self.shared.client_udp_target() {
-            let _ = self.udp_media_socket.send_to(datagram, target);
+            let encrypted = self
+                .shared
+                .active_media_cipher
+                .lock()
+                .ok()
+                .and_then(|mut guard| guard.as_mut().and_then(|c| c.encrypt_datagram(datagram)));
+            if let Some(ciphertext) = encrypted {
+                let _ = self.udp_media_socket.send_to(&ciphertext, target);
+            }
         }
     }
 
@@ -209,16 +232,26 @@ fn run_discovery_broadcaster(
     }
 }
 
-fn run_tcp_control_server(shared: Arc<HostSessionShared>, stop_flag: Arc<AtomicBool>) {
-    let listener = match TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], CONTROL_TCP_PORT))) {
+fn run_tcp_control_server(
+    shared: Arc<HostSessionShared>,
+    stop_flag: Arc<AtomicBool>,
+    usb_only: bool,
+) {
+    let bind_ip = if usb_only { [127, 0, 0, 1] } else { [0, 0, 0, 0] };
+    let bind_addr = SocketAddr::from((bind_ip, CONTROL_TCP_PORT));
+    let listener = match TcpListener::bind(bind_addr) {
         Ok(l) => l,
         Err(e) => {
-            warn!("Failed to bind TCP control port {CONTROL_TCP_PORT}: {e}");
+            warn!("Failed to bind TCP control socket {bind_addr}: {e}");
             return;
         }
     };
     let _ = listener.set_nonblocking(true);
-    info!(port = CONTROL_TCP_PORT, "TCP Control & Win32 SendInput server listening");
+    info!(
+        addr = %bind_addr,
+        usb_only,
+        "Encrypted TCP Control & Win32 SendInput server listening"
+    );
 
     while !stop_flag.load(Ordering::Acquire) {
         match listener.accept() {
@@ -227,6 +260,9 @@ fn run_tcp_control_server(shared: Arc<HostSessionShared>, stop_flag: Arc<AtomicB
                 handle_client_connection(stream, peer.ip(), &shared, &stop_flag);
                 if let Ok(mut target) = shared.active_client_udp.lock() {
                     *target = None;
+                }
+                if let Ok(mut cipher) = shared.active_media_cipher.lock() {
+                    *cipher = None;
                 }
                 info!(peer = %peer, "Client disconnected from TCP control channel");
             }
@@ -239,6 +275,17 @@ fn run_tcp_control_server(shared: Arc<HostSessionShared>, stop_flag: Arc<AtomicB
             }
         }
     }
+}
+
+fn send_encrypted_packet(
+    stream: &mut TcpStream,
+    cipher: &mut SessionCipher,
+    packet: &CompactControlPacket,
+) -> std::io::Result<()> {
+    let framed = cipher
+        .encrypt_control_frame(&packet.encode_body())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+    write_all_flush(stream, &framed)
 }
 
 fn handle_client_connection(
@@ -262,63 +309,108 @@ fn handle_client_connection(
     let mut failed_pair_attempts: u8 = 0;
     let mut pending_handshake: Option<(VideoCodec, u16)> = None;
 
+    // Step 1: Mandatory ephemeral P-256 ECDH key exchange before any control traffic
+    let client_kex_body = loop {
+        if stop_flag.load(Ordering::Acquire) {
+            return;
+        }
+        if connected_at.elapsed() >= UNAUTH_HANDSHAKE_TIMEOUT {
+            warn!(peer = %peer_ip, "Closing TCP connection after key exchange timeout");
+            return;
+        }
+        match read_length_prefixed_body(&mut stream) {
+            Ok(Some(b)) => break b,
+            Ok(None) => return,
+            Err(ref e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                continue;
+            }
+            Err(_) => return,
+        }
+    };
+
+    let Some(client_kex) = KeyExchangePayload::decode_body(&client_kex_body) else {
+        warn!(peer = %peer_ip, "Rejected client that did not initiate P-256 ECDH key exchange");
+        return;
+    };
+
+    let host_kp = EphemeralP256KeyPair::generate();
+    let host_kex_frame = host_kp.encode_key_exchange_frame();
+    if write_all_flush(&mut stream, &host_kex_frame).is_err() {
+        return;
+    }
+
+    let mut session_cipher = match host_kp.derive_session(&client_kex, true) {
+        Ok(c) => c,
+        Err(e) => {
+            warn!(peer = %peer_ip, error = e, "ECDH P-256 key derivation failed; closing connection");
+            return;
+        }
+    };
+
     if require_pairing && shared.pairing.is_peer_locked_out(peer_ip) {
         let locked = CompactControlPacket::PairResult {
             status: PairStatus::LockedOut,
             issued_token: None,
             message: "Too many failed pairing attempts; temporarily locked out.".to_string(),
-        }
-        .encode_framed();
-        let _ = write_all_flush(&mut stream, &locked);
+        };
+        let _ = send_encrypted_packet(&mut stream, &mut session_cipher, &locked);
         return;
     }
 
-    let complete_handshake =
-        |stream: &mut TcpStream, codec: VideoCodec, client_udp_port: u16| {
-            let udp_port = if client_udp_port == 0 {
-                MEDIA_UDP_PORT
-            } else {
-                client_udp_port
-            };
-            if let Ok(mut target) = shared.active_client_udp.lock() {
-                *target = Some(SocketAddr::new(peer_ip, udp_port));
-            }
-            if let Ok(mut codec_guard) = shared.negotiated_codec.lock() {
-                *codec_guard = codec;
-            }
-
-            if let Ok(topo) = shared.topology.lock() {
-                if let Ok(mut idrs) = shared.pending_idr_monitors.lock() {
-                    for m in &topo.monitors {
-                        idrs.push(m.monitor_id);
-                    }
-                }
-                let monitors = handshake_monitors_from_topology(&topo);
-                let initial_layout = build_default_arc_layout(&monitors);
-                let resp = CompactControlPacket::HandshakeResponse {
-                    negotiated_codec: codec,
-                    audio_sample_rate_hz: 48_000,
-                    audio_channels: 2,
-                    monitors,
-                    initial_layout,
-                }
-                .encode_framed();
-                let _ = write_all_flush(stream, &resp);
-            }
-
-            info!(
-                peer_udp = %SocketAddr::new(peer_ip, udp_port),
-                codec = ?codec,
-                "Completed authenticated client handshake; streaming UDP media"
-            );
+    let complete_handshake = |stream: &mut TcpStream,
+                              cipher: &mut SessionCipher,
+                              codec: VideoCodec,
+                              client_udp_port: u16| {
+        let udp_port = if client_udp_port == 0 {
+            MEDIA_UDP_PORT
+        } else {
+            client_udp_port
         };
+        // Install AES-256-GCM UDP media cipher before activating UDP target so no plaintext is ever sent
+        if let Ok(mut media_guard) = shared.active_media_cipher.lock() {
+            *media_guard = Some(cipher.clone_media_cipher());
+        }
+        if let Ok(mut target) = shared.active_client_udp.lock() {
+            *target = Some(SocketAddr::new(peer_ip, udp_port));
+        }
+        if let Ok(mut codec_guard) = shared.negotiated_codec.lock() {
+            *codec_guard = codec;
+        }
+
+        if let Ok(topo) = shared.topology.lock() {
+            if let Ok(mut idrs) = shared.pending_idr_monitors.lock() {
+                for m in &topo.monitors {
+                    idrs.push(m.monitor_id);
+                }
+            }
+            let monitors = handshake_monitors_from_topology(&topo);
+            let initial_layout = build_default_arc_layout(&monitors);
+            let resp = CompactControlPacket::HandshakeResponse {
+                negotiated_codec: codec,
+                audio_sample_rate_hz: 48_000,
+                audio_channels: 2,
+                monitors,
+                initial_layout,
+            };
+            let _ = send_encrypted_packet(stream, cipher, &resp);
+        }
+
+        info!(
+            peer_udp = %SocketAddr::new(peer_ip, udp_port),
+            codec = ?codec,
+            "Completed authenticated & AES-256-GCM encrypted handshake; streaming UDP media"
+        );
+    };
 
     while !stop_flag.load(Ordering::Acquire) {
         if !authenticated && connected_at.elapsed() >= UNAUTH_HANDSHAKE_TIMEOUT {
             warn!(peer = %peer_ip, "Closing unauthenticated TCP connection after handshake timeout");
             break;
         }
-        let body = match read_length_prefixed_body(&mut stream) {
+        let encrypted_body = match read_length_prefixed_body(&mut stream) {
             Ok(Some(b)) => b,
             Ok(None) => continue,
             Err(ref e)
@@ -329,9 +421,8 @@ fn handle_client_connection(
                 if authenticated && last_clipboard_poll.elapsed() >= Duration::from_millis(400) {
                     last_clipboard_poll = Instant::now();
                     if let Some((sequence, text)) = clipboard.poll_local_change() {
-                        let pkt = CompactControlPacket::ClipboardUpdate { sequence, text }
-                            .encode_framed();
-                        if write_all_flush(&mut stream, &pkt).is_err() {
+                        let pkt = CompactControlPacket::ClipboardUpdate { sequence, text };
+                        if send_encrypted_packet(&mut stream, &mut session_cipher, &pkt).is_err() {
                             break;
                         }
                     }
@@ -339,6 +430,14 @@ fn handle_client_connection(
                 continue;
             }
             Err(_) => break,
+        };
+
+        let Some(body) = session_cipher.decrypt_control_body(&encrypted_body) else {
+            warn!(
+                peer = %peer_ip,
+                "Rejected unencrypted, tampered, or replayed control frame; closing connection"
+            );
+            break;
         };
 
         let Some(packet) = CompactControlPacket::decode_body(&body) else {
@@ -352,7 +451,12 @@ fn handle_client_connection(
                 ..
             } => {
                 if authenticated {
-                    complete_handshake(&mut stream, preferred_codec, client_udp_port);
+                    complete_handshake(
+                        &mut stream,
+                        &mut session_cipher,
+                        preferred_codec,
+                        client_udp_port,
+                    );
                 } else {
                     pending_handshake = Some((preferred_codec, client_udp_port));
                     challenge_nonce = shared.pairing.generate_nonce();
@@ -360,12 +464,11 @@ fn handle_client_connection(
                         nonce: challenge_nonce,
                         requires_pin: true,
                         host_id: shared.pairing.host_id().to_string(),
-                    }
-                    .encode_framed();
-                    let _ = write_all_flush(&mut stream, &challenge);
+                    };
+                    let _ = send_encrypted_packet(&mut stream, &mut session_cipher, &challenge);
                     info!(
                         peer = %peer_ip,
-                        "Issued HMAC-SHA256 pairing challenge to connecting client"
+                        "Issued encrypted HMAC-SHA256 pairing challenge to connecting client"
                     );
                 }
             }
@@ -382,9 +485,8 @@ fn handle_client_connection(
                         issued_token: None,
                         message: "Too many failed pairing attempts; temporarily locked out."
                             .to_string(),
-                    }
-                    .encode_framed();
-                    let _ = write_all_flush(&mut stream, &locked);
+                    };
+                    let _ = send_encrypted_packet(&mut stream, &mut session_cipher, &locked);
                     break;
                 }
 
@@ -398,9 +500,8 @@ fn handle_client_connection(
                     status: outcome.status,
                     issued_token: outcome.issued_token,
                     message: outcome.message.clone(),
-                }
-                .encode_framed();
-                let _ = write_all_flush(&mut stream, &result_pkt);
+                };
+                let _ = send_encrypted_packet(&mut stream, &mut session_cipher, &result_pkt);
 
                 if outcome.status == PairStatus::Ok {
                     authenticated = true;
@@ -410,7 +511,7 @@ fn handle_client_connection(
                         "Client passed HMAC-SHA256 pairing verification"
                     );
                     if let Some((codec, udp_port)) = pending_handshake.take() {
-                        complete_handshake(&mut stream, codec, udp_port);
+                        complete_handshake(&mut stream, &mut session_cipher, codec, udp_port);
                     }
                 } else {
                     failed_pair_attempts = failed_pair_attempts.saturating_add(1);
@@ -493,9 +594,8 @@ fn handle_client_connection(
                 let pong = CompactControlPacket::Pong {
                     client_timestamp_us,
                     host_qpc_us: qpc_now_us(),
-                }
-                .encode_framed();
-                let _ = write_all_flush(&mut stream, &pong);
+                };
+                let _ = send_encrypted_packet(&mut stream, &mut session_cipher, &pong);
             }
 
             CompactControlPacket::HandshakeResponse { .. }

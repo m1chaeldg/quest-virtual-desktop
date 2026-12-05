@@ -19,18 +19,19 @@ pub struct DiscoveredHostEndpoint {
     pub codecs: Vec<VideoCodec>,
 }
 
-/// Broadcasts `QUAD_DESK_PROBE` on UDP `9940` and waits up to `timeout` for a `QUAD_DESK_HELLO`
-/// beacon from the Windows 11 host daemon.
-pub fn discover_windows_host(timeout: Duration) -> Result<Option<DiscoveredHostEndpoint>, ClientError> {
+/// Broadcasts `QUAD_DESK_PROBE` on UDP `9940` and collects all unique `QUAD_DESK_HELLO`
+/// beacons received within `timeout` so a rogue LAN beacon cannot shadow a paired host.
+pub fn discover_windows_hosts(timeout: Duration) -> Result<Vec<DiscoveredHostEndpoint>, ClientError> {
     let socket = UdpSocket::bind("0.0.0.0:0")
         .map_err(|e| ClientError::Android(format!("bind UDP discovery probe socket: {e}")))?;
     let _ = socket.set_broadcast(true);
-    let _ = socket.set_read_timeout(Some(Duration::from_millis(200)));
+    let _ = socket.set_read_timeout(Some(Duration::from_millis(120)));
 
     let broadcast_addr = SocketAddr::from(([255, 255, 255, 255], DISCOVERY_UDP_PORT));
     let deadline = Instant::now() + timeout;
     let mut last_probe = Instant::now() - Duration::from_secs(2);
     let mut buf = [0u8; 512];
+    let mut endpoints: Vec<DiscoveredHostEndpoint> = Vec::new();
 
     while Instant::now() < deadline {
         if last_probe.elapsed() >= Duration::from_millis(600) {
@@ -41,13 +42,23 @@ pub fn discover_windows_host(timeout: Duration) -> Result<Option<DiscoveredHostE
         if let Ok((len, peer)) = socket.recv_from(&mut buf) {
             if let Ok(text) = core::str::from_utf8(&buf[..len]) {
                 if let Some(endpoint) = parse_beacon_to_endpoint(text, peer.ip()) {
-                    return Ok(Some(endpoint));
+                    if !endpoints
+                        .iter()
+                        .any(|e| e.control_addr == endpoint.control_addr && e.hostname == endpoint.hostname)
+                    {
+                        endpoints.push(endpoint);
+                    }
                 }
             }
         }
     }
 
-    Ok(None)
+    Ok(endpoints)
+}
+
+/// Broadcasts `QUAD_DESK_PROBE` on UDP `9940` and returns the first `QUAD_DESK_HELLO` beacon.
+pub fn discover_windows_host(timeout: Duration) -> Result<Option<DiscoveredHostEndpoint>, ClientError> {
+    Ok(discover_windows_hosts(timeout)?.into_iter().next())
 }
 
 pub fn parse_beacon_to_endpoint(text: &str, sender_ip: IpAddr) -> Option<DiscoveredHostEndpoint> {

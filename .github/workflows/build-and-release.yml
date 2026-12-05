@@ -48,13 +48,14 @@ jobs:
       git_commit_short: ${{ steps.nbgv.outputs.GitCommitIdShort }}
     steps:
       - name: Checkout repository (full history for NBGV)
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Calculate version with Nerdbank.GitVersioning
         id: nbgv
-        uses: dotnet/nbgv@v0.5.2
+        uses: dotnet/nbgv@705dad19ab067f12f4e9eeaa60812e01edef5d25 # v0.5.2
         with:
           setCommonVars: true
 
@@ -151,13 +152,18 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
 
       - name: Install Rust stable toolchain
-        uses: dtolnay/rust-toolchain@stable
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
 
       - name: Cache Cargo workspace
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@98c8021b550208e191a6a3145459bfc9fb29c4c0 # v2.8.0
         with:
           workspaces: quad-desk -> target
           key: host-windows-x64
@@ -226,7 +232,7 @@ jobs:
           )
 
       - name: Upload Windows host artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@65462803fa7603622eb77a259910548862a9b32e # v4.4.0
         with:
           name: host-windows
           path: dist/host-windows/*
@@ -241,7 +247,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
 
       - name: Install native build dependencies (CMake, Ninja, Autotools)
         run: |
@@ -255,17 +263,19 @@ jobs:
             libtool
 
       - name: Install Rust stable toolchain with aarch64-linux-android target
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-linux-android
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal --target aarch64-linux-android
+          rustup default stable
 
       - name: Install cargo-ndk
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@de6bbd1333b8f331563d54a051e542c7dfef81c3 # v2.68.34
         with:
           tool: cargo-ndk
 
       - name: Cache Cargo workspace
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@98c8021b550208e191a6a3145459bfc9fb29c4c0 # v2.8.0
         with:
           workspaces: quad-desk -> target
           key: quest-arm64-openxr-static
@@ -323,13 +333,13 @@ jobs:
             --features openxr-static
 
       - name: Set up JDK 17 for Quest Gradle project
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@7a6d8a8234af8eb26422e24e3a042129d0bc34f9 # v4.2.2
         with:
           distribution: temurin
           java-version: '17'
 
       - name: Set up Gradle 8.11.1
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@017a9effdb900e5b5b2fddfb590a105619dca3c3 # v4.4.2
         with:
           gradle-version: 8.11.1
 
@@ -402,7 +412,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload Quest 3 APK artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@65462803fa7603622eb77a259910548862a9b32e # v4.4.0
         with:
           name: quest-apk
           path: dist/quest-apk/*
@@ -417,16 +427,18 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
 
       - name: Set up JDK 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@7a6d8a8234af8eb26422e24e3a042129d0bc34f9 # v4.2.2
         with:
           distribution: temurin
           java-version: '21'
 
       - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@017a9effdb900e5b5b2fddfb590a105619dca3c3 # v4.4.2
 
       - name: Configure Android APK signing (Secrets release keystore with debug fallback)
         id: signing
@@ -499,7 +511,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload Android Companion APK artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@65462803fa7603622eb77a259910548862a9b32e # v4.4.0
         with:
           name: android-app
           path: dist/android-app/*
@@ -521,7 +533,7 @@ jobs:
       contents: write
     steps:
       - name: Download all build artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
         with:
           path: release-assets
           merge-multiple: true
@@ -564,7 +576,7 @@ jobs:
           EOF
 
       - name: Create or update GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@da05d552573ad5aba039eaac05058a918a7bf631 # v2.2.2
         with:
           tag_name: ${{ needs.version.outputs.release_tag }}
           target_commitish: ${{ github.sha }}

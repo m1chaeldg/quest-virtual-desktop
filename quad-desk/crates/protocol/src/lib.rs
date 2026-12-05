@@ -10,6 +10,7 @@
 
 pub mod auth;
 pub mod control;
+pub mod crypto;
 pub mod discovery;
 pub mod media;
 
@@ -24,6 +25,11 @@ pub use crate::control::{
     build_default_arc_layout, handshake_monitors_from_topology, read_length_prefixed_body,
     write_all_flush, CompactControlPacket, ControlMessage, HandshakeMonitorInfo, PairStatus,
     MAX_CLIPBOARD_BYTES,
+};
+pub use crate::crypto::{
+    fill_os_random, hkdf_expand, hkdf_extract, EphemeralP256KeyPair, KeyExchangePayload,
+    MediaCipher, SessionCipher, UdpReplayWindow, MEDIA_ENCRYPTED_MAGIC, OP_ENCRYPTED_FRAME,
+    OP_KEY_EXCHANGE,
 };
 pub use crate::discovery::{DiscoveryBeacon, MDNS_SERVICE_TYPE};
 pub use crate::media::{

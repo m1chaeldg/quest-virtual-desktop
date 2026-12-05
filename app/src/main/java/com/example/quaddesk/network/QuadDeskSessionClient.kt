@@ -10,6 +10,8 @@ import com.example.quaddesk.protocol.PairingCrypto
 import com.example.quaddesk.protocol.ProtocolConstants
 import com.example.quaddesk.protocol.ReassembledFrame
 import com.example.quaddesk.protocol.ReassemblyOutcome
+import com.example.quaddesk.protocol.SessionCipher
+import com.example.quaddesk.protocol.SessionCrypto
 import com.example.quaddesk.protocol.SpatialMonitorPose
 import com.example.quaddesk.protocol.VideoCodec
 import java.io.DataInputStream
@@ -82,8 +84,8 @@ data class SessionTelemetry(
 )
 
 /**
- * Manages the live TCP control channel (port 9941) with HMAC-SHA256 PIN/token pairing,
- * bidirectional clipboard sync, and UDP media stream receiver (port 9942).
+ * Manages the encrypted TCP control channel (port 9941) with ephemeral P-256 ECDH + AES-256-GCM,
+ * HMAC-SHA256 PIN/token pairing, bidirectional clipboard sync, and encrypted UDP media receiver (port 9942).
  */
 class QuadDeskSessionClient(
     private val scope: CoroutineScope,
@@ -158,24 +160,34 @@ class QuadDeskSessionClient(
                 val dataOut = DataOutputStream(tcpSocket.getOutputStream())
                 val dataIn = DataInputStream(tcpSocket.getInputStream())
 
-                // Send HandshakeRequest
+                // 1. Ephemeral P-256 ECDH key exchange + HKDF-SHA256 AES-256-GCM session derivation
+                val clientKeys = SessionCrypto.generateEphemeralKeyPair()
+                dataOut.write(SessionCrypto.encodeKeyExchangeFrame(clientKeys.publicKeySec1, clientKeys.salt))
+                dataOut.flush()
+
+                val hostKexBody = readRawFrameBody(dataIn)
+                    ?: throw IllegalStateException("Host closed connection during encryption key exchange")
+                val hostKex = SessionCrypto.decodeKeyExchangeBody(hostKexBody)
+                    ?: throw IllegalStateException("Host sent an invalid encryption key exchange frame")
+                val sessionCipher = SessionCrypto.deriveClientSession(clientKeys, hostKex)
+
+                // 2. Send encrypted HandshakeRequest
                 val req = ControlMessage.HandshakeRequest(
                     preferredCodec = preferredCodec,
                     clientUdpPort = udpSocket.localPort,
                     maxMonitors = 4,
                     audioOpusEnabled = true,
                 )
-                dataOut.write(ControlWireCodec.encodeFrame(req))
-                dataOut.flush()
+                writeEncryptedControlFrame(dataOut, sessionCipher, req)
 
-                // Negotiate optional HMAC-SHA256 PIN/token pairing before HandshakeResponse
+                // 3. Negotiate HMAC-SHA256 PIN/token pairing over the encrypted channel before HandshakeResponse
                 var authenticated = false
                 var resolvedHostId = cleanIp
                 var handshakeResp: ControlMessage.HandshakeResponse? = null
                 var triedSavedToken = false
 
                 while (isActive && handshakeResp == null) {
-                    val inbound = readControlFrame(dataIn)
+                    val inbound = readEncryptedControlFrame(dataIn, sessionCipher)
                         ?: throw IllegalStateException("Host closed connection during handshake")
 
                     when (inbound) {
@@ -193,12 +205,11 @@ class QuadDeskSessionClient(
                                     inbound.nonce,
                                     clientId,
                                 )
-                                dataOut.write(
-                                    ControlWireCodec.encodeFrame(
-                                        ControlMessage.PairAuth(clientId, proof),
-                                    ),
+                                writeEncryptedControlFrame(
+                                    dataOut,
+                                    sessionCipher,
+                                    ControlMessage.PairAuth(clientId, proof),
                                 )
-                                dataOut.flush()
                             } else {
                                 // Interactive 6-digit PIN loop until host accepts or locks out
                                 var lastError: String? = null
@@ -224,14 +235,13 @@ class QuadDeskSessionClient(
                                         nonce = inbound.nonce,
                                         clientId = clientId,
                                     )
-                                    dataOut.write(
-                                        ControlWireCodec.encodeFrame(
-                                            ControlMessage.PairAuth(clientId, proof),
-                                        ),
+                                    writeEncryptedControlFrame(
+                                        dataOut,
+                                        sessionCipher,
+                                        ControlMessage.PairAuth(clientId, proof),
                                     )
-                                    dataOut.flush()
 
-                                    val resultMsg = readControlFrame(dataIn) as? ControlMessage.PairResult
+                                    val resultMsg = readEncryptedControlFrame(dataIn, sessionCipher) as? ControlMessage.PairResult
                                         ?: throw IllegalStateException("Host closed connection during PIN verification")
                                     when (resultMsg.status) {
                                         PairStatus.OK -> {
@@ -306,14 +316,16 @@ class QuadDeskSessionClient(
                 )
 
                 val expectedHostAddress = tcpSocket.inetAddress
-                val udpJob = launch(Dispatchers.IO) { runUdpMediaLoop(udpSocket, expectedHostAddress) }
-                val writerJob = launch(Dispatchers.IO) { runTcpWriterLoop(dataOut) }
+                val udpJob = launch(Dispatchers.IO) {
+                    runUdpMediaLoop(udpSocket, expectedHostAddress, sessionCipher)
+                }
+                val writerJob = launch(Dispatchers.IO) { runTcpWriterLoop(dataOut, sessionCipher) }
                 val pingJob = launch(Dispatchers.IO) { runPingLoop() }
                 val statsJob = launch(Dispatchers.Default) { runTelemetryLoop(monitors) }
 
-                // TCP control reader loop
+                // Encrypted TCP control reader loop
                 while (isActive) {
-                    val msg = readControlFrame(dataIn) ?: break
+                    val msg = readEncryptedControlFrame(dataIn, sessionCipher) ?: break
                     handleInboundControlMessage(msg)
                 }
 
@@ -393,14 +405,34 @@ class QuadDeskSessionClient(
         latestAudioDriftMs = driftMs
     }
 
-    private fun readControlFrame(dataIn: DataInputStream): ControlMessage? {
+    private fun readRawFrameBody(dataIn: DataInputStream): ByteArray? {
         val lenBytes = ByteArray(4)
         dataIn.readFully(lenBytes)
         val length = ByteBuffer.wrap(lenBytes).order(ByteOrder.LITTLE_ENDIAN).int
         if (length <= 0 || length > 98_304) return null
         val body = ByteArray(length)
         dataIn.readFully(body)
-        return ControlWireCodec.decodeBody(body)
+        return body
+    }
+
+    private fun writeEncryptedControlFrame(
+        dataOut: DataOutputStream,
+        cipher: SessionCipher,
+        msg: ControlMessage,
+    ) {
+        val frame = cipher.encryptControlFrame(ControlWireCodec.encodeBody(msg))
+        dataOut.write(frame)
+        dataOut.flush()
+    }
+
+    private fun readEncryptedControlFrame(
+        dataIn: DataInputStream,
+        cipher: SessionCipher,
+    ): ControlMessage? {
+        val rawBody = readRawFrameBody(dataIn) ?: return null
+        val plainBody = cipher.decryptControlBody(rawBody)
+            ?: throw SecurityException("Rejected unencrypted, tampered, or replayed control frame")
+        return ControlWireCodec.decodeBody(plainBody)
     }
 
     private fun handleInboundControlMessage(msg: ControlMessage) {
@@ -429,11 +461,9 @@ class QuadDeskSessionClient(
         }
     }
 
-    private suspend fun runTcpWriterLoop(dataOut: DataOutputStream) {
+    private suspend fun runTcpWriterLoop(dataOut: DataOutputStream, cipher: SessionCipher) {
         for (msg in outboundQueue) {
-            val frame = ControlWireCodec.encodeFrame(msg)
-            dataOut.write(frame)
-            dataOut.flush()
+            writeEncryptedControlFrame(dataOut, cipher, msg)
         }
     }
 
@@ -445,7 +475,11 @@ class QuadDeskSessionClient(
         }
     }
 
-    private fun runUdpMediaLoop(udpSocket: DatagramSocket, expectedHostAddress: InetAddress?) {
+    private fun runUdpMediaLoop(
+        udpSocket: DatagramSocket,
+        expectedHostAddress: InetAddress?,
+        sessionCipher: SessionCipher,
+    ) {
         val buffer = ByteArray(2048)
         while (!udpSocket.isClosed) {
             try {
@@ -454,15 +488,17 @@ class QuadDeskSessionClient(
                 if (expectedHostAddress != null && packet.address != expectedHostAddress) {
                     continue
                 }
+                // Strictly require authenticated AES-256-GCM "QDE1" encryption + anti-replay
+                val plain = sessionCipher.decryptMediaDatagram(packet.data, packet.length) ?: continue
                 totalUdpPackets.incrementAndGet()
 
-                val header = MediaPacketHeader.decode(packet.data, 0, packet.length) ?: continue
-                val payloadLen = packet.length - ProtocolConstants.MEDIA_HEADER_BYTES
+                val header = MediaPacketHeader.decode(plain, 0, plain.size) ?: continue
+                val payloadLen = plain.size - ProtocolConstants.MEDIA_HEADER_BYTES
                 if (payloadLen <= 0) continue
 
                 if (header.isAudio || header.monitorId == ProtocolConstants.AUDIO_MONITOR_ID) {
                     audioPacketsCount.incrementAndGet()
-                    val opus = packet.data.copyOfRange(
+                    val opus = plain.copyOfRange(
                         ProtocolConstants.MEDIA_HEADER_BYTES,
                         ProtocolConstants.MEDIA_HEADER_BYTES + payloadLen,
                     )
@@ -472,7 +508,7 @@ class QuadDeskSessionClient(
                     if (monId !in 0 until MAX_TRACKED_MONITORS) continue
                     monitorBytesWindow.getOrPut(monId) { AtomicLong(0L) }.addAndGet(payloadLen.toLong())
                     val reassembler = reassemblers.getOrPut(monId) { MonitorFrameReassembler(monId) }
-                    when (val outcome = reassembler.pushChunk(header, packet.data, ProtocolConstants.MEDIA_HEADER_BYTES, payloadLen)) {
+                    when (val outcome = reassembler.pushChunk(header, plain, ProtocolConstants.MEDIA_HEADER_BYTES, payloadLen)) {
                         is ReassemblyOutcome.Complete -> {
                             monitorFramesWindow.getOrPut(monId) { AtomicLong(0L) }.incrementAndGet()
                             monitorLastQpc.getOrPut(monId) { AtomicLong(0L) }.set(outcome.frame.timestampUs)

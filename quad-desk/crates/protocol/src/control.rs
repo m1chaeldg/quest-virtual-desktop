@@ -174,6 +174,14 @@ pub enum CompactControlPacket {
 
 impl CompactControlPacket {
     pub fn encode_framed(&self) -> Vec<u8> {
+        let body = self.encode_body();
+        let mut frame = Vec::with_capacity(4 + body.len());
+        frame.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        frame.extend_from_slice(&body);
+        frame
+    }
+
+    pub fn encode_body(&self) -> Vec<u8> {
         let mut body = Vec::new();
         match self {
             Self::HandshakeRequest {
@@ -339,11 +347,7 @@ impl CompactControlPacket {
                 body.extend_from_slice(&raw[..valid_len]);
             }
         }
-
-        let mut frame = Vec::with_capacity(4 + body.len());
-        frame.extend_from_slice(&(body.len() as u32).to_le_bytes());
-        frame.extend_from_slice(&body);
-        frame
+        body
     }
 
     pub fn decode_body(body: &[u8]) -> Option<Self> {

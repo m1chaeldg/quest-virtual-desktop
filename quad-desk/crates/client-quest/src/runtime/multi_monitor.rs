@@ -27,15 +27,16 @@ use {
     crate::audio::{AudioPlaybackConfig, AudioSyncMetrics, OboeAudioPlayer},
     crate::compositor::{BlendModePreference, CompositorFrameLoop, QuestPassthrough},
     crate::interaction::{
-        build_key_event_packet, ControllerFrameInput, NegotiatedHostSession,
+        build_key_event_packet, ControllerFrameInput, NegotiatedHostSession, PairingCredentials,
         QuestControlClient, QuestControllerActions,
     },
-    crate::net::discover_windows_host,
+    crate::net::discover_windows_hosts,
+    crate::runtime::HostLayoutStore,
     crate::video::ZeroCopyMonitorSurface,
     crate::xr::{QuestVulkanSession, QuestXrInstance, SessionEventOutcome},
     android_activity::input::{InputEvent, KeyAction},
     android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent},
-    quad_desk_protocol::{CompactControlPacket, VideoCodec, MEDIA_UDP_PORT},
+    quad_desk_protocol::{CompactControlPacket, VideoCodec, CONTROL_TCP_PORT, MEDIA_UDP_PORT},
     std::net::{SocketAddr, UdpSocket},
     std::sync::atomic::{AtomicBool, Ordering},
     std::sync::{Arc, Mutex},
@@ -482,6 +483,8 @@ impl ActiveMultiMonitorSession {
         session: &QuestVulkanSession,
         host_control_addr: SocketAddr,
         max_monitors: u8,
+        credentials: &PairingCredentials,
+        host_store: Option<&mut HostLayoutStore>,
     ) -> Result<Self, ClientError> {
         // 1. Bind UDP :9942 before TCP handshake so initial IDR keyframes & Opus audio arrive cleanly
         let udp_socket = UdpSocket::bind(SocketAddr::from(([0, 0, 0, 0], MEDIA_UDP_PORT)))
@@ -493,13 +496,22 @@ impl ActiveMultiMonitorSession {
             .unwrap_or(MEDIA_UDP_PORT);
         let _ = udp_socket.set_read_timeout(Some(Duration::from_millis(10)));
 
-        // 2. TCP :9941 handshake negotiating HEVC + up to 3-4 MttVDD virtual monitors + 48 kHz Opus audio
-        let (control_client, negotiated) = QuestControlClient::connect_and_handshake(
+        // 2. Encrypted TCP :9941 handshake negotiating HEVC + up to 3-4 MttVDD virtual monitors + 48 kHz Opus audio
+        let (control_client, negotiated) = QuestControlClient::connect_with_credentials(
             host_control_addr,
             VideoCodec::Hevc,
             local_udp_port,
             max_monitors,
+            credentials,
         )?;
+        if let (Some(store), Some(tok), Some(h_id)) = (
+            host_store,
+            negotiated.issued_token,
+            negotiated.host_id.as_deref(),
+        ) {
+            store.save_pairing_token(h_id, tok);
+        }
+        let mut media_cipher = control_client.clone_media_cipher();
 
         let table = MonitorStreamTable::create_from_handshake(
             xr_instance,
@@ -546,7 +558,8 @@ impl ActiveMultiMonitorSession {
         let control = Arc::new(Mutex::new(control_client));
         let stop_flag = Arc::new(AtomicBool::new(false));
 
-        // 4. Dedicated UDP :9942 demux thread:
+        // 4. Dedicated AES-256-GCM authenticated UDP :9942 demux thread:
+        //    - Decrypts & anti-replay-verifies every "QDE1" datagram before parsing MediaPacketHeader
         //    - stream_type=1 (Opus audio) -> lock-free audio_tx -> OboeAudioPlayer (20-40ms jitter buffer)
         //    - stream_type=0 (HEVC/AV1)   -> HashMap<u8, MonitorStream> -> AMediaCodec + AvClockAnchor
         let rx_streams = Arc::clone(&streams);
@@ -578,12 +591,15 @@ impl ActiveMultiMonitorSession {
                         continue;
                     }
 
-                    let packet = &datagram_buf[..len];
+                    // Strictly require authenticated AES-256-GCM "QDE1" encryption + anti-replay
+                    let Some(plain) = media_cipher.decrypt_datagram(&datagram_buf[..len]) else {
+                        continue;
+                    };
                     // Fast path: route Opus audio packets directly without locking the video table
-                    if let Ok(hdr) = MediaPacketHeader::from_le_bytes(packet) {
+                    if let Ok(hdr) = MediaPacketHeader::from_le_bytes(&plain) {
                         if hdr.is_audio() {
                             if let Some(ref tx) = audio_tx {
-                                let _ = tx.try_send(packet.to_vec());
+                                let _ = tx.try_send(plain);
                             }
                             continue;
                         }
@@ -593,7 +609,7 @@ impl ActiveMultiMonitorSession {
                         let Ok(mut guard) = rx_streams.lock() else {
                             continue;
                         };
-                        match guard.route_udp_datagram_with_sync(packet, &rx_clock, |_| {}) {
+                        match guard.route_udp_datagram_with_sync(&plain, &rx_clock, |_| {}) {
                             Ok(a) => a,
                             Err(e) => {
                                 warn!(error = %e, "AMediaCodec multi-monitor decode error");
@@ -813,6 +829,9 @@ impl MultiMonitorQuestRuntime {
             BlendModePreference::Opaque,
         );
 
+        let mut host_store = app
+            .internal_data_path()
+            .map(|dir| HostLayoutStore::load(dir.join("quaddesk_hosts.txt")));
         let mut active_session: Option<ActiveMultiMonitorSession> = None;
         let mut last_discovery_attempt = Instant::now() - Duration::from_secs(10);
         let mut last_fps_log = Instant::now();
@@ -823,6 +842,7 @@ impl MultiMonitorQuestRuntime {
             max_monitors,
             max_layer_count = caps.max_layer_count,
             controller_input_active = controller_actions.is_some(),
+            paired_hosts = host_store.as_ref().map_or(0, HostLayoutStore::trusted_host_count),
             "Entering Milestone 4 OpenXR multi-monitor + spatial interaction frame loop"
         );
 
@@ -852,36 +872,80 @@ impl MultiMonitorQuestRuntime {
                 }
             }
 
-            // 3. Auto-discover Windows 11 host on UDP :9940 when not yet connected
+            // 3. Auto-connect ONLY to USB-C ADB loopback (127.0.0.1) or previously paired LAN hosts
             if active_session.is_none()
                 && last_discovery_attempt.elapsed() >= Duration::from_secs(2)
             {
                 last_discovery_attempt = Instant::now();
-                match discover_windows_host(Duration::from_millis(250)) {
-                    Ok(Some(endpoint)) => {
-                        info!(
-                            hostname = %endpoint.hostname,
-                            control = %endpoint.control_addr,
-                            advertised_monitors = endpoint.monitor_count,
-                            "Discovered Windows 11 QuadDesk host; initializing multi-monitor arc"
-                        );
-                        match ActiveMultiMonitorSession::connect_and_start(
-                            xr_instance,
-                            &session,
-                            endpoint.control_addr,
-                            max_monitors,
-                        ) {
-                            Ok(sess) => {
-                                prev_counts.clear();
-                                active_session = Some(sess);
-                            }
-                            Err(err) => {
-                                warn!(error = %err, "Failed to start multi-monitor zero-copy session");
+
+                // Prefer direct USB-C ADB reverse tunnel (127.0.0.1:9941) when active
+                let usb_addr = SocketAddr::from(([127, 0, 0, 1], CONTROL_TCP_PORT));
+                let usb_creds = PairingCredentials {
+                    client_id: "quest3-openxr".to_string(),
+                    saved_token: None,
+                    pin_code: None,
+                    expected_host_id: None,
+                };
+                if let Ok(sess) = ActiveMultiMonitorSession::connect_and_start(
+                    xr_instance,
+                    &session,
+                    usb_addr,
+                    max_monitors,
+                    &usb_creds,
+                    host_store.as_mut(),
+                ) {
+                    info!(control = %usb_addr, "Connected over trusted USB-C loopback tunnel");
+                    prev_counts.clear();
+                    active_session = Some(sess);
+                } else {
+                    match discover_windows_hosts(Duration::from_millis(250)) {
+                        Ok(endpoints) => {
+                            for endpoint in endpoints {
+                                let creds = match host_store.as_ref() {
+                                    Some(store) => store.auto_connect_credentials_for(
+                                        endpoint.control_addr,
+                                        &endpoint.hostname,
+                                    ),
+                                    None if endpoint.control_addr.ip().is_loopback() => {
+                                        Some(usb_creds.clone())
+                                    }
+                                    None => None,
+                                };
+                                let Some(creds) = creds else {
+                                    warn!(
+                                        hostname = %endpoint.hostname,
+                                        control = %endpoint.control_addr,
+                                        "Ignoring unpaired LAN host beacon; only previously paired hosts or USB-C loopback (127.0.0.1) may auto-connect"
+                                    );
+                                    continue;
+                                };
+                                info!(
+                                    hostname = %endpoint.hostname,
+                                    control = %endpoint.control_addr,
+                                    advertised_monitors = endpoint.monitor_count,
+                                    "Connecting to paired Windows 11 QuadDesk host; initializing multi-monitor arc"
+                                );
+                                match ActiveMultiMonitorSession::connect_and_start(
+                                    xr_instance,
+                                    &session,
+                                    endpoint.control_addr,
+                                    max_monitors,
+                                    &creds,
+                                    host_store.as_mut(),
+                                ) {
+                                    Ok(sess) => {
+                                        prev_counts.clear();
+                                        active_session = Some(sess);
+                                        break;
+                                    }
+                                    Err(err) => {
+                                        warn!(error = %err, "Failed to start multi-monitor zero-copy session");
+                                    }
+                                }
                             }
                         }
+                        Err(err) => warn!(error = %err, "Host discovery probe failed"),
                     }
-                    Ok(None) => {}
-                    Err(err) => warn!(error = %err, "Host discovery probe failed"),
                 }
             }
 

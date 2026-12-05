@@ -5,6 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+aes-gcm = "0.10"
 bincode.workspace = true
+p256 = { version = "0.13", features = ["ecdh"] }
 serde.workspace = true
 thiserror.workspace = true
