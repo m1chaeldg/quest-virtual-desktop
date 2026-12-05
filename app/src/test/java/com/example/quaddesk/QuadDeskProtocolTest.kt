@@ -52,10 +52,18 @@ class QuadDeskProtocolTest {
         assertEquals(9942, parsed.mediaPort)
         assertEquals(3, parsed.monitorCount)
         assertEquals(listOf(VideoCodec.HEVC, VideoCodec.AV1), parsed.supportedCodecs)
+
+        val beaconWithIp =
+            "QUAD_DESK_HELLO|WIN11-STUDIO|9941|9942|4|HEVC,AV1|192.168.1.42".toByteArray()
+        val parsedWithIp =
+            ControlWireCodec.parseDiscoveryBeacon(beaconWithIp, beaconWithIp.size, "10.0.0.1")
+        assertNotNull(parsedWithIp)
+        assertEquals("192.168.1.42", parsedWithIp!!.ipAddress)
+        assertEquals(4, parsedWithIp.monitorCount)
     }
 
     @Test
-    fun handshakeResponse_roundTripsMonitors() {
+    fun handshakeResponse_roundTripsMonitorsAndInitialLayout() {
         val original = ControlMessage.HandshakeResponse(
             negotiatedCodec = VideoCodec.AV1,
             audioSampleRateHz = 48_000,
@@ -63,6 +71,22 @@ class QuadDeskProtocolTest {
             monitors = listOf(
                 MonitorDescriptor(0, "Display 1", 2560, 1440, 60, 0, 0, true),
                 MonitorDescriptor(1, "Display 2", 1920, 1080, 60, 2560, 0, false),
+            ),
+            initialLayout = listOf(
+                com.example.quaddesk.protocol.SpatialMonitorPose(
+                    monitorId = 0,
+                    distanceMeters = 1.30f,
+                    yawDegrees = -22f,
+                    widthMeters = 1.20f,
+                    heightMeters = 0.675f,
+                ),
+                com.example.quaddesk.protocol.SpatialMonitorPose(
+                    monitorId = 1,
+                    distanceMeters = 1.30f,
+                    yawDegrees = 22f,
+                    widthMeters = 1.20f,
+                    heightMeters = 0.675f,
+                ),
             ),
         )
         val frame = ControlWireCodec.encodeFrame(original)
@@ -75,6 +99,9 @@ class QuadDeskProtocolTest {
         assertEquals(2, decoded.monitors.size)
         assertEquals(2560, decoded.monitors[0].width)
         assertEquals(1920, decoded.monitors[1].width)
+        assertEquals(2, decoded.initialLayout.size)
+        assertEquals(-22f, decoded.initialLayout[0].yawDegrees, 0.001f)
+        assertEquals(22f, decoded.initialLayout[1].yawDegrees, 0.001f)
     }
 
     @Test

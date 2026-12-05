@@ -1,9 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="com.quaddesk.quest">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
+    <!-- Section 5 Essentials: Local LAN Wi-Fi streaming + Meta Quest 3 Mixed-Reality Scene/Passthrough -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="com.oculus.permission.USE_SCENE" />
+    <uses-permission android:name="com.oculus.permission.HAND_TRACKING" />
 
     <uses-feature
         android:name="com.oculus.feature.PASSTHROUGH"
@@ -12,11 +13,18 @@
         android:name="android.hardware.vr.headtracking"
         android:required="true"
         android:version="1" />
+    <uses-feature
+        android:name="oculus.software.handtracking"
+        android:required="false" />
+    <uses-feature
+        android:name="android.hardware.vulkan.version"
+        android:version="0x401000"
+        android:required="false" />
 
     <application
         android:allowBackup="false"
         android:hasCode="false"
-        android:label="QuadDesk Quest">
+        android:label="QuadDesk">
         <meta-data
             android:name="com.oculus.supportedDevices"
             android:value="quest3|quest3s|questpro" />

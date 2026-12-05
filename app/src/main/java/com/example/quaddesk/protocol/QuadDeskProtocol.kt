@@ -12,6 +12,7 @@ object ProtocolConstants {
 
     const val DISCOVERY_MAGIC = "QUAD_DESK_HELLO"
     const val DISCOVERY_PROBE = "QUAD_DESK_PROBE"
+    const val MDNS_SERVICE_TYPE = "_quaddesk._udp.local."
 
     const val STREAM_TYPE_VIDEO: Int = 0
     const val STREAM_TYPE_AUDIO: Int = 1
@@ -172,6 +173,7 @@ sealed interface ControlMessage {
         val audioSampleRateHz: Int,
         val audioChannels: Int,
         val monitors: List<MonitorDescriptor>,
+        val initialLayout: List<SpatialMonitorPose> = emptyList(),
     ) : ControlMessage
 
     data class PointerEvent(
@@ -215,7 +217,12 @@ object ControlWireCodec {
             }
 
             is ControlMessage.HandshakeResponse -> {
-                val capacity = 9 + msg.monitors.size * 17
+                val layoutSectionBytes = if (msg.initialLayout.isNotEmpty()) {
+                    2 + msg.initialLayout.size * 18
+                } else {
+                    0
+                }
+                val capacity = 9 + msg.monitors.size * 17 + layoutSectionBytes
                 ByteBuffer.allocate(capacity).order(ByteOrder.LITTLE_ENDIAN).apply {
                     put(ProtocolConstants.OP_HANDSHAKE_RESP)
                     put(msg.negotiatedCodec.wireId)
@@ -231,6 +238,17 @@ object ControlWireCodec {
                         putInt(m.virtualY)
                         put(if (m.isPrimary) 1 else 0)
                         put(0)
+                    }
+                    if (msg.initialLayout.isNotEmpty()) {
+                        putShort(msg.initialLayout.size.toShort())
+                        msg.initialLayout.forEach { pose ->
+                            put(pose.monitorId.toByte())
+                            putFloat(pose.distanceMeters)
+                            putFloat(pose.yawDegrees)
+                            putFloat(pose.widthMeters)
+                            putFloat(pose.heightMeters)
+                            put(if (pose.projectionMode == LayerProjectionMode.CURVED_CYLINDER) 1 else 0)
+                        }
                     }
                 }.array()
             }
@@ -330,7 +348,38 @@ object ControlWireCodec {
                         }
                     }
                 }
-                ControlMessage.HandshakeResponse(codec, sampleRate, channels, monitors)
+                val initialLayout = if (buf.remaining() >= 2) {
+                    val layoutCount = (buf.short.toInt() and 0xFFFF).coerceAtMost(8)
+                    buildList {
+                        repeat(layoutCount) {
+                            if (buf.remaining() >= 18) {
+                                val monId = buf.get().toInt() and 0xFF
+                                val dist = buf.float
+                                val yaw = buf.float
+                                val widthM = buf.float
+                                val heightM = buf.float
+                                val curved = buf.get().toInt() != 0
+                                add(
+                                    SpatialMonitorPose(
+                                        monitorId = monId,
+                                        distanceMeters = dist,
+                                        yawDegrees = yaw,
+                                        widthMeters = widthM,
+                                        heightMeters = heightM,
+                                        projectionMode = if (curved) {
+                                            LayerProjectionMode.CURVED_CYLINDER
+                                        } else {
+                                            LayerProjectionMode.FLAT_QUAD
+                                        },
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    emptyList()
+                }
+                ControlMessage.HandshakeResponse(codec, sampleRate, channels, monitors, initialLayout)
             }
 
             ProtocolConstants.OP_PONG -> {
@@ -356,7 +405,8 @@ object ControlWireCodec {
     }
 
     /**
-     * Parses `QUAD_DESK_HELLO|hostname|controlPort|mediaPort|monitorCount|HEVC,AV1` UDP broadcast beacons.
+     * Parses `QUAD_DESK_HELLO|hostname|controlPort|mediaPort|monitorCount|HEVC,AV1[|hostIp]`
+     * UDP broadcast beacons.
      */
     fun parseDiscoveryBeacon(payload: ByteArray, length: Int, senderIp: String): DiscoveredHost? {
         if (length <= 0 || length > payload.size) return null
@@ -378,10 +428,11 @@ object ControlWireCodec {
             }
             ?.ifEmpty { listOf(VideoCodec.HEVC) }
             ?: listOf(VideoCodec.HEVC)
+        val explicitHostIp = parts.getOrNull(6)?.trim()?.takeIf { it.isNotBlank() }
 
         return DiscoveredHost(
             hostname = hostname,
-            ipAddress = senderIp,
+            ipAddress = explicitHostIp ?: senderIp,
             controlPort = controlPort,
             mediaPort = mediaPort,
             monitorCount = monitorCount,

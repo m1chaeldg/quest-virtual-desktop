@@ -4,7 +4,6 @@
 //!   `RequestKeyframe` → immediate IDR trigger, and QPC RTT `Ping`/`Pong`
 //! - UDP port `9942`: Low-latency sender for MTU-safe video chunks & QPC-stamped Opus audio
 
-use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -12,17 +11,15 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use quad_desk_protocol::{
-    DiscoveryBeacon, DisplayTopologySnapshot, VideoCodec, CONTROL_TCP_PORT, DISCOVERY_PROBE,
-    DISCOVERY_UDP_PORT, MEDIA_UDP_PORT,
+    build_default_arc_layout, handshake_monitors_from_topology, read_length_prefixed_body,
+    write_all_flush, CompactControlPacket, DiscoveryBeacon, DisplayTopologySnapshot, VideoCodec,
+    CONTROL_TCP_PORT, DISCOVERY_UDP_PORT, MEDIA_UDP_PORT,
 };
 use tracing::{info, warn};
 
 use crate::clock::qpc_now_us;
 use crate::error::HostError;
 use crate::input::injector::OsInputInjector;
-use crate::net::wire::{
-    decode_client_body, encode_handshake_response_frame, encode_pong_frame, InboundClientCommand,
-};
 
 /// Shared runtime state connecting the TCP control thread with the capture/encode/audio loops.
 pub struct HostSessionShared {
@@ -132,6 +129,16 @@ impl Drop for HostNetworkServer {
     }
 }
 
+/// Detects the primary outbound LAN IPv4 address without sending any packets on the wire.
+fn detect_local_ipv4() -> Option<String> {
+    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("192.0.2.1:9940").ok()?;
+    match sock.local_addr().ok()?.ip() {
+        IpAddr::V4(v4) if !v4.is_loopback() && !v4.is_unspecified() => Some(v4.to_string()),
+        _ => None,
+    }
+}
+
 fn run_discovery_broadcaster(
     hostname: String,
     shared: Arc<HostSessionShared>,
@@ -154,7 +161,12 @@ fn run_discovery_broadcaster(
     let mut last_broadcast = Instant::now() - Duration::from_secs(5);
     let mut buf = [0u8; 512];
 
-    info!(port = DISCOVERY_UDP_PORT, hostname = %hostname, "UDP LAN discovery broadcaster active");
+    info!(
+        port = DISCOVERY_UDP_PORT,
+        hostname = %hostname,
+        host_ip = ?detect_local_ipv4(),
+        "UDP LAN discovery broadcaster active"
+    );
 
     while !stop_flag.load(Ordering::Acquire) {
         let make_beacon = || {
@@ -165,6 +177,7 @@ fn run_discovery_broadcaster(
                 .unwrap_or(1);
             DiscoveryBeacon {
                 hostname: hostname.clone(),
+                host_ip: detect_local_ipv4(),
                 control_port: CONTROL_TCP_PORT,
                 media_port: MEDIA_UDP_PORT,
                 monitor_count,
@@ -180,11 +193,9 @@ fn run_discovery_broadcaster(
         }
 
         if let Ok((len, peer)) = socket.recv_from(&mut buf) {
-            if let Ok(text) = core::str::from_utf8(&buf[..len]) {
-                if text.trim().starts_with(DISCOVERY_PROBE) {
-                    let payload = make_beacon();
-                    let _ = socket.send_to(payload.as_bytes(), peer);
-                }
+            if DiscoveryBeacon::is_probe(&buf[..len]) {
+                let payload = make_beacon();
+                let _ = socket.send_to(payload.as_bytes(), peer);
             }
         }
     }
@@ -234,9 +245,8 @@ fn handle_client_connection(
     let mut injector = OsInputInjector::new();
 
     while !stop_flag.load(Ordering::Acquire) {
-        let mut len_buf = [0u8; 4];
-        match stream.read_exact(&mut len_buf) {
-            Ok(()) => {}
+        let body = match read_length_prefixed_body(&mut stream) {
+            Ok(b) => b,
             Err(ref e)
                 if e.kind() == std::io::ErrorKind::WouldBlock
                     || e.kind() == std::io::ErrorKind::TimedOut =>
@@ -244,24 +254,14 @@ fn handle_client_connection(
                 continue;
             }
             Err(_) => break,
-        }
+        };
 
-        let body_len = u32::from_le_bytes(len_buf) as usize;
-        if body_len == 0 || body_len > 65_536 {
-            break;
-        }
-
-        let mut body = vec![0u8; body_len];
-        if stream.read_exact(&mut body).is_err() {
-            break;
-        }
-
-        let Some(cmd) = decode_client_body(&body) else {
+        let Some(packet) = CompactControlPacket::decode_body(&body) else {
             continue;
         };
 
-        match cmd {
-            InboundClientCommand::HandshakeRequest {
+        match packet {
+            CompactControlPacket::HandshakeRequest {
                 preferred_codec,
                 client_udp_port,
                 ..
@@ -285,9 +285,17 @@ fn handle_client_connection(
                             idrs.push(m.monitor_id);
                         }
                     }
-                    let resp = encode_handshake_response_frame(preferred_codec, 48_000, 2, &topo);
-                    let _ = stream.write_all(&resp);
-                    let _ = stream.flush();
+                    let monitors = handshake_monitors_from_topology(&topo);
+                    let initial_layout = build_default_arc_layout(&monitors);
+                    let resp = CompactControlPacket::HandshakeResponse {
+                        negotiated_codec: preferred_codec,
+                        audio_sample_rate_hz: 48_000,
+                        audio_channels: 2,
+                        monitors,
+                        initial_layout,
+                    }
+                    .encode_framed();
+                    let _ = write_all_flush(&mut stream, &resp);
                 }
 
                 info!(
@@ -297,7 +305,7 @@ fn handle_client_connection(
                 );
             }
 
-            InboundClientCommand::PointerEvent {
+            CompactControlPacket::PointerEvent {
                 monitor_id,
                 u,
                 v,
@@ -318,7 +326,7 @@ fn handle_client_connection(
                 }
             }
 
-            InboundClientCommand::KeyEvent {
+            CompactControlPacket::KeyEvent {
                 key_code,
                 is_down,
                 modifiers_mask,
@@ -328,19 +336,24 @@ fn handle_client_connection(
                 }
             }
 
-            InboundClientCommand::RequestKeyframe { monitor_id } => {
+            CompactControlPacket::RequestKeyframe { monitor_id } => {
                 if let Ok(mut idrs) = shared.pending_idr_monitors.lock() {
                     idrs.push(monitor_id);
                 }
             }
 
-            InboundClientCommand::LayoutUpdate { .. } => {}
+            CompactControlPacket::LayoutUpdate { .. } => {}
 
-            InboundClientCommand::Ping { client_timestamp_us } => {
-                let pong = encode_pong_frame(client_timestamp_us, qpc_now_us());
-                let _ = stream.write_all(&pong);
-                let _ = stream.flush();
+            CompactControlPacket::Ping { client_timestamp_us } => {
+                let pong = CompactControlPacket::Pong {
+                    client_timestamp_us,
+                    host_qpc_us: qpc_now_us(),
+                }
+                .encode_framed();
+                let _ = write_all_flush(&mut stream, &pong);
             }
+
+            CompactControlPacket::HandshakeResponse { .. } | CompactControlPacket::Pong { .. } => {}
         }
     }
 

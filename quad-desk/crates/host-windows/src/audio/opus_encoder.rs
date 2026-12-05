@@ -2,10 +2,7 @@
 //! and 20-byte `MediaPacketHeader` UDP audio datagram framing.
 
 use opus::{Application, Bitrate, Channels, Encoder};
-use quad_desk_protocol::{
-    MediaPacketHeader, AUDIO_MONITOR_ID, FLAG_END_OF_FRAME, MEDIA_HEADER_BYTES,
-    MTU_SAFE_PAYLOAD_BYTES, STREAM_TYPE_AUDIO,
-};
+use quad_desk_protocol::{pack_audio_opus, MTU_SAFE_PAYLOAD_BYTES};
 
 use crate::audio::config::AudioCaptureConfig;
 use crate::error::HostError;
@@ -115,20 +112,8 @@ impl OpusAudioEncoder {
             let frame_id = self.next_frame_id;
             self.next_frame_id = self.next_frame_id.wrapping_add(1).max(1);
 
-            let header = MediaPacketHeader {
-                stream_type: STREAM_TYPE_AUDIO,
-                monitor_id: AUDIO_MONITOR_ID,
-                flags: FLAG_END_OF_FRAME,
-                reserved: 0,
-                frame_id,
-                chunk_idx: 0,
-                chunk_total: 1,
-                timestamp_us,
-            };
-
-            let mut udp_datagram = Vec::with_capacity(MEDIA_HEADER_BYTES + encoded_len);
-            udp_datagram.extend_from_slice(&header.to_le_bytes());
-            udp_datagram.extend_from_slice(&self.scratch_opus[..encoded_len]);
+            let udp_datagram =
+                pack_audio_opus(frame_id, timestamp_us, &self.scratch_opus[..encoded_len]);
 
             out_packets.push(EncodedAudioPacket {
                 frame_id,
@@ -165,6 +150,9 @@ impl OpusAudioEncoder {
 mod tests {
     use super::*;
     use crate::audio::config::OpusFrameDurationMs;
+    use quad_desk_protocol::{
+        MediaPacketHeader, AUDIO_MONITOR_ID, MEDIA_HEADER_BYTES, STREAM_TYPE_AUDIO,
+    };
 
     #[test]
     fn encodes_10ms_stereo_frames_with_exact_qpc_header_timestamps() {

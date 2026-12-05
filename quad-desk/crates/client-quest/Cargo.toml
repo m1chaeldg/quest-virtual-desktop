@@ -7,7 +7,26 @@ license.workspace = true
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+# Dynamic loader (default): loads `libopenxr_loader.so` from `android/app/src/main/jniLibs/arm64-v8a/`.
+default = ["openxr-loaded"]
+openxr-loaded = ["openxr/loaded"]
+# Static loader alternative: links OpenXR loader statically into `libquad_desk_client_quest.so`.
+openxr-static = ["openxr/static"]
+
 [dependencies]
 quad-desk-protocol = { path = "../protocol" }
+openxr = "0.22"
+opus = "0.3"
 thiserror.workspace = true
 tracing.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+android-activity = { version = "0.6", features = ["native-activity"] }
+jni = "0.21"
+ndk = { version = "0.9", features = ["media"] }
+ndk-context = "0.1"
+ndk-sys = "0.6"
+oboe = "0.6"
+tracing-android = "0.2"
+tracing-subscriber.workspace = true

@@ -1,57 +1,80 @@
-//! Meta Quest 3 native OpenXR client library (`cdylib`) sharing identical wire-protocol
-//! structs from `quad-desk-protocol` with `host-windows`.
+//! Meta Quest 3 native OpenXR client library (`cdylib`) built directly with `openxr` (0.22+),
+//! `ndk`, and `android-activity` — zero Unity or Unreal engine overhead.
 //!
-//! Planned runtime stack:
-//! - `XR_KHR_android_create_instance` + `XR_KHR_vulkan_enable2`
-//! - `XR_FB_passthrough` (full-room color passthrough)
-//! - `XR_KHR_android_surface_swapchain` + `AMediaCodec` zero-copy HEVC/AV1 decode
-//! - `oboe` / `AAudio` low-latency Opus audio playback
+//! Shares identical wire-protocol structs, TCP control framing, UDP discovery, and MTU frame
+//! reassembly from `quad-desk-protocol` with `host-windows`.
+//!
+//! - **Section 4A (`xr`):** `XR_KHR_android_create_instance`, `XR_KHR_vulkan_enable2` /
+//!   `XR_KHR_opengl_es_enable`, `XR_FB_passthrough`, `XR_KHR_android_surface_swapchain`, and
+//!   optional `XR_KHR_composition_layer_cylinder` + `XR_EXT_hand_tracking`.
+//! - **Section 4B (`video`):** Zero-copy `xrCreateSwapchainAndroidSurfaceKHR` →
+//!   `ANativeWindow_fromSurface` → `AMediaCodec` (`video/hevc` / `video/av01`) →
+//!   `AMediaCodec_releaseOutputBuffer(..., true)` direct to OpenXR swapchain Surface.
+//! - **Section 4C (`compositor`):** Painter's Algorithm `xrWaitFrame → xrBeginFrame → xrEndFrame`
+//!   layer stack: Layer 0 `XrCompositionLayerPassthroughFB`, Layers 1..N
+//!   `XrCompositionLayerQuad` / `XrCompositionLayerCylinderKHR`, optional Layer N+1
+//!   `XrCompositionLayerProjection` minimal laser/grab-handle overlay.
+//! - **Section 4D (`audio`):** Dedicated `oboe` (`AAudio`) `PerformanceMode::LowLatency` thread,
+//!   Opus 48 kHz stereo decoder with PLC, 20–40 ms jitter buffer, and ±25 ms A/V drift correction.
+//! - **Section 4E (`interaction`):** OpenXR Touch controller `XrSpaceLocation` aim raycasting,
+//!   `[0.0..1.0]` UV `PointerEvent` TCP `:9941` dispatch, Grip 6-DoF monitor repositioning, and
+//!   thumbstick up/down `XrExtent2Df` scaling.
 
-pub use quad_desk_protocol::{
-    ControlMessage, DisplayTopologySnapshot, MediaPacketHeader, MonitorDescriptor,
-    SpatialQuadLayout, VideoCodec, CONTROL_TCP_PORT, DISCOVERY_UDP_PORT, MEDIA_UDP_PORT,
+#[cfg(target_os = "android")]
+pub mod android_entry;
+pub mod audio;
+pub mod compositor;
+pub mod error;
+pub mod interaction;
+pub mod video;
+pub mod xr;
+
+#[cfg(target_os = "android")]
+pub use crate::audio::OboeAudioPlayer;
+pub use crate::audio::{
+    AudioJitterBuffer, AudioPlaybackConfig, AudioSyncMetrics, AvClockAnchor, DecodedAudioChunk,
+    OpusUdpDecoder,
+};
+pub use crate::compositor::{
+    arc_cylinder_pose, arc_quad_pose, build_minimal_overlay_triangles,
+    build_monitor_composition_layer, build_passthrough_composition_layer, BlendModePreference,
+    CompositorFrameLoop, CompositorLayerStack, FrameTickResult, LaserRaySpec,
+    MonitorCompositionLayer, MonitorLayerSurface, OverlayVertex, ProjectionOverlayLayer,
+    QuestPassthrough,
+};
+pub use crate::error::ClientError;
+pub use crate::interaction::{
+    aim_ray_from_location, aim_ray_from_pose, intersect_ray_with_quad, is_space_location_valid,
+    raycast_monitors, ControllerFrameInput, InteractionFrameOutput, ManagedMonitor, MonitorRayHit,
+    NegotiatedHostSession, QuestControlClient, QuestControllerActions, RaycastQuadTarget,
+    SpatialWindowManager, MAX_MONITOR_WIDTH_M, MAX_RAYCAST_DISTANCE_M, MIN_MONITOR_WIDTH_M,
+    MOUSE_BUTTON_LEFT_BIT, MOUSE_BUTTON_MIDDLE_BIT, MOUSE_BUTTON_RIGHT_BIT,
+};
+pub use crate::video::{
+    codec_mime_type, MonitorDecodeMetrics, MonitorDecodeSpec, MonitorVideoPipeline,
+    MultiMonitorDecodeManager, VideoDecodeSink, VideoIngressAction,
+};
+#[cfg(target_os = "android")]
+pub use crate::video::{
+    AndroidSurfaceSwapchain, DecodeDrainResult, ZeroCopyMediaCodecDecoder, ZeroCopyMonitorSurface,
+};
+pub use crate::xr::{
+    negotiate_extensions, AvailableExtensions, ExtensionPolicy, GraphicsBackend,
+    GraphicsPreference, NegotiatedExtensions, QuestRuntimeCapabilities, QuestXrConfig,
+    QuestXrInstance, OPTIONAL_OPENXR_EXTENSIONS, REQUIRED_OPENXR_EXTENSIONS,
 };
 
-/// Required OpenXR extensions enabled during `xrCreateInstance`.
-pub const REQUIRED_OPENXR_EXTENSIONS: &[&str] = &[
-    "XR_KHR_android_create_instance",
-    "XR_KHR_vulkan_enable2",
-    "XR_FB_passthrough",
-    "XR_KHR_android_surface_swapchain",
-];
-
-/// Optional OpenXR extensions for curved ultrawide displays and hand-tracking raycast input.
-pub const OPTIONAL_OPENXR_EXTENSIONS: &[&str] = &[
-    "XR_KHR_composition_layer_cylinder",
-    "XR_EXT_hand_tracking",
-];
+pub use quad_desk_protocol::{
+    build_default_arc_layout, handshake_monitors_from_topology, CompactControlPacket,
+    ControlMessage, DiscoveryBeacon, DisplayTopologySnapshot, FrameReassembler,
+    HandshakeMonitorInfo, MediaPacketHeader, MonitorDescriptor, ReassembledFrame,
+    ReassemblyOutcome, SpatialQuadLayout, VideoCodec, CONTROL_TCP_PORT, DISCOVERY_UDP_PORT,
+    MDNS_SERVICE_TYPE, MEDIA_UDP_PORT,
+};
 
 /// Builds a default ergonomic curved arc layout from a `DisplayTopologySnapshot` received
 /// during the TCP `:9941` handshake or on a `WM_DISPLAYCHANGE` `TopologyChanged` event.
 pub fn build_arc_layout(topology: &DisplayTopologySnapshot) -> Vec<SpatialQuadLayout> {
-    let count = topology.monitors.len();
-    let yaws: &[f32] = match count {
-        0 | 1 => &[0.0],
-        2 => &[-22.0, 22.0],
-        3 => &[-34.0, 0.0, 34.0],
-        _ => &[-46.0, -15.0, 15.0, 46.0],
-    };
-
-    topology
-        .monitors
-        .iter()
-        .enumerate()
-        .map(|(idx, mon)| {
-            let aspect = (mon.rect.height as f32 / mon.rect.width.max(1) as f32).clamp(0.35, 1.0);
-            let width_m = 1.20;
-            SpatialQuadLayout {
-                monitor_id: mon.monitor_id,
-                distance_m: 1.30,
-                yaw_deg: *yaws.get(idx).unwrap_or(&0.0),
-                width_m,
-                height_m: width_m * aspect,
-                curved_cylinder: false,
-            }
-        })
-        .collect()
+    let monitors = handshake_monitors_from_topology(topology);
+    build_default_arc_layout(&monitors)
 }
