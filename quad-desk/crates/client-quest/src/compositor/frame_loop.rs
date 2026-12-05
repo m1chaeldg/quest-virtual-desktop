@@ -247,6 +247,85 @@ impl CompositorFrameLoop {
             blend_mode: self.blend_mode,
         })
     }
+
+    /// Runs `xrWaitFrame → xrBeginFrame → xrEndFrame` where `build_monitors` executes right after
+    /// `xrBeginFrame` with the exact predicted `xr_sys::Time` and display period (`dt_sec`).
+    ///
+    /// This lets `QuestControllerActions::poll_frame` + `SpatialWindowManager::update_frame` move
+    /// and scale monitor quads with zero 1-frame lag before `xrEndFrame` submission.
+    pub fn tick_frame_dynamic<F>(
+        &mut self,
+        reference_space: xr_sys::Space,
+        passthrough_handle: Option<xr_sys::PassthroughLayerFB>,
+        overlay: Option<&ProjectionOverlayLayer>,
+        mut build_monitors: F,
+    ) -> Result<FrameTickResult, ClientError>
+    where
+        F: FnMut(xr_sys::Time, f32) -> Vec<MonitorLayerSurface>,
+    {
+        let wait_info = xr_sys::FrameWaitInfo {
+            ty: xr_sys::FrameWaitInfo::TYPE,
+            next: core::ptr::null(),
+        };
+        let mut frame_state = xr_sys::FrameState::out(core::ptr::null_mut());
+        let wait_res =
+            unsafe { (self.wait_frame_fn)(self.session, &wait_info, frame_state.as_mut_ptr()) };
+        if wait_res.into_raw() < 0 {
+            return Err(ClientError::OpenXr(wait_res));
+        }
+        let frame_state = unsafe { frame_state.assume_init() };
+        let should_render: bool = frame_state.should_render.into();
+        let display_time = frame_state.predicted_display_time;
+        let period_ns = frame_state.predicted_display_period.as_nanos();
+        let dt_sec = if period_ns > 0 {
+            (period_ns as f32 / 1_000_000_000.0).clamp(0.004, 0.05)
+        } else {
+            1.0 / 90.0
+        };
+
+        let begin_info = xr_sys::FrameBeginInfo {
+            ty: xr_sys::FrameBeginInfo::TYPE,
+            next: core::ptr::null(),
+        };
+        let begin_res = unsafe { (self.begin_frame_fn)(self.session, &begin_info) };
+        if begin_res.into_raw() < 0 {
+            return Err(ClientError::OpenXr(begin_res));
+        }
+
+        let layer_ptrs = if should_render {
+            let monitors = build_monitors(display_time, dt_sec);
+            self.stack
+                .prepare(reference_space, passthrough_handle, &monitors, overlay);
+            self.stack.collect_base_headers()
+        } else {
+            Vec::new()
+        };
+
+        let end_info = xr_sys::FrameEndInfo {
+            ty: xr_sys::FrameEndInfo::TYPE,
+            next: core::ptr::null(),
+            display_time,
+            environment_blend_mode: self.blend_mode.to_openxr(),
+            layer_count: layer_ptrs.len() as u32,
+            layers: if layer_ptrs.is_empty() {
+                core::ptr::null()
+            } else {
+                layer_ptrs.as_ptr()
+            },
+        };
+        let end_res = unsafe { (self.end_frame_fn)(self.session, &end_info) };
+        if end_res.into_raw() < 0 {
+            return Err(ClientError::OpenXr(end_res));
+        }
+
+        Ok(FrameTickResult {
+            predicted_display_time_ns: display_time.as_nanos(),
+            predicted_display_period_ns: period_ns,
+            should_render,
+            submitted_layer_count: layer_ptrs.len(),
+            blend_mode: self.blend_mode,
+        })
+    }
 }
 
 #[cfg(test)]

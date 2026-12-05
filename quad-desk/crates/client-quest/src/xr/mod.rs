@@ -1,5 +1,7 @@
 pub mod extensions;
 pub mod instance;
+#[cfg(target_os = "android")]
+pub mod vulkan_session;
 
 pub use extensions::{
     negotiate_extensions, AvailableExtensions, ExtensionPolicy, GraphicsBackend,
@@ -9,3 +11,5 @@ pub use extensions::{
     REQUIRED_OPENXR_EXTENSIONS,
 };
 pub use instance::{QuestRuntimeCapabilities, QuestXrConfig, QuestXrInstance};
+#[cfg(target_os = "android")]
+pub use vulkan_session::{QuestVulkanSession, SessionEventOutcome};

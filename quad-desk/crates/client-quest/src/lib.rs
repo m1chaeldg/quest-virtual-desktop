@@ -5,8 +5,8 @@
 //! reassembly from `quad-desk-protocol` with `host-windows`.
 //!
 //! - **Section 4A (`xr`):** `XR_KHR_android_create_instance`, `XR_KHR_vulkan_enable2` /
-//!   `XR_KHR_opengl_es_enable`, `XR_FB_passthrough`, `XR_KHR_android_surface_swapchain`, and
-//!   optional `XR_KHR_composition_layer_cylinder` + `XR_EXT_hand_tracking`.
+//!   `XR_KHR_opengl_es_enable`, `XR_FB_passthrough`, `XR_KHR_android_surface_swapchain`,
+//!   minimal headless Vulkan2 `QuestVulkanSession`, and optional cylinder + hand tracking.
 //! - **Section 4B (`video`):** Zero-copy `xrCreateSwapchainAndroidSurfaceKHR` →
 //!   `ANativeWindow_fromSurface` → `AMediaCodec` (`video/hevc` / `video/av01`) →
 //!   `AMediaCodec_releaseOutputBuffer(..., true)` direct to OpenXR swapchain Surface.
@@ -19,6 +19,9 @@
 //! - **Section 4E (`interaction`):** OpenXR Touch controller `XrSpaceLocation` aim raycasting,
 //!   `[0.0..1.0]` UV `PointerEvent` TCP `:9941` dispatch, Grip 6-DoF monitor repositioning, and
 //!   thumbstick up/down `XrExtent2Df` scaling.
+//! - **Milestone 1 & 2 (`net` + `runtime`):** End-to-end single-monitor (`SingleMonitorQuestRuntime`)
+//!   and multi-monitor (`MultiMonitorQuestRuntime` backed by `HashMap<u8, MonitorStream>`) zero-copy
+//!   HEVC/AV1 streaming for 3–4 independent MttVDD virtual displays floating in an arc.
 
 #[cfg(target_os = "android")]
 pub mod android_entry;
@@ -26,6 +29,8 @@ pub mod audio;
 pub mod compositor;
 pub mod error;
 pub mod interaction;
+pub mod net;
+pub mod runtime;
 pub mod video;
 pub mod xr;
 
@@ -44,11 +49,20 @@ pub use crate::compositor::{
 };
 pub use crate::error::ClientError;
 pub use crate::interaction::{
-    aim_ray_from_location, aim_ray_from_pose, intersect_ray_with_quad, is_space_location_valid,
-    raycast_monitors, ControllerFrameInput, InteractionFrameOutput, ManagedMonitor, MonitorRayHit,
-    NegotiatedHostSession, QuestControlClient, QuestControllerActions, RaycastQuadTarget,
-    SpatialWindowManager, MAX_MONITOR_WIDTH_M, MAX_RAYCAST_DISTANCE_M, MIN_MONITOR_WIDTH_M,
-    MOUSE_BUTTON_LEFT_BIT, MOUSE_BUTTON_MIDDLE_BIT, MOUSE_BUTTON_RIGHT_BIT,
+    aim_ray_from_location, aim_ray_from_pose, android_keycode_to_win32_code,
+    build_key_event_packet, encode_modifiers_mask, intersect_ray_with_cylinder,
+    intersect_ray_with_quad, is_space_location_valid, raycast_monitors, ControllerFrameInput,
+    InteractionFrameOutput, ManagedMonitor, MonitorRayHit, NegotiatedHostSession,
+    QuestControlClient, QuestControllerActions, RaycastQuadTarget, SpatialWindowManager,
+    KEY_MOD_ALT, KEY_MOD_CTRL, KEY_MOD_META, KEY_MOD_SHIFT, MAX_MONITOR_WIDTH_M,
+    MAX_RAYCAST_DISTANCE_M, MIN_MONITOR_WIDTH_M, MOUSE_BUTTON_LEFT_BIT, MOUSE_BUTTON_MIDDLE_BIT,
+    MOUSE_BUTTON_RIGHT_BIT,
+};
+pub use crate::net::{discover_windows_host, parse_beacon_to_endpoint, DiscoveredHostEndpoint};
+#[cfg(target_os = "android")]
+pub use crate::runtime::{MultiMonitorQuestRuntime, SingleMonitorQuestRuntime};
+pub use crate::runtime::{
+    resolve_arc_layouts, MonitorStream, MonitorStreamTable, DEFAULT_MAX_VIRTUAL_MONITORS,
 };
 pub use crate::video::{
     codec_mime_type, MonitorDecodeMetrics, MonitorDecodeSpec, MonitorVideoPipeline,
@@ -63,6 +77,8 @@ pub use crate::xr::{
     GraphicsPreference, NegotiatedExtensions, QuestRuntimeCapabilities, QuestXrConfig,
     QuestXrInstance, OPTIONAL_OPENXR_EXTENSIONS, REQUIRED_OPENXR_EXTENSIONS,
 };
+#[cfg(target_os = "android")]
+pub use crate::xr::{QuestVulkanSession, SessionEventOutcome};
 
 pub use quad_desk_protocol::{
     build_default_arc_layout, handshake_monitors_from_topology, CompactControlPacket,

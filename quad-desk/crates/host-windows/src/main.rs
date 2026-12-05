@@ -77,6 +77,14 @@ enum Commands {
         /// Opus frame duration in milliseconds (10 or 20, default 10 ms).
         #[arg(long, default_value_t = 10)]
         audio_frame_ms: u32,
+
+        /// Optional single monitor_id to stream (e.g. `--monitor 0` for Milestone 1 single-monitor mode).
+        #[arg(long)]
+        monitor: Option<u8>,
+
+        /// Disable WASAPI audio capture (video-only zero-copy pipeline mode).
+        #[arg(long, default_value_t = false)]
+        no_audio: bool,
     },
 
     /// Enumerate all active Windows 11 IDXGIOutput monitors and virtual screen bounding rectangles.
@@ -190,6 +198,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             fps,
             hostname,
             audio_frame_ms,
+            monitor,
+            no_audio,
         } => {
             run_full_host_daemon(
                 codec.into(),
@@ -201,6 +211,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     OpusFrameDurationMs::Ms10
                 },
+                monitor,
+                !no_audio,
             )?;
         }
 
@@ -544,58 +556,121 @@ fn run_wasapi_audio_daemon(config: AudioCaptureConfig) -> Result<(), HostError> 
     Ok(())
 }
 
+fn filter_topology_for_monitor(
+    snapshot: &DisplayTopologySnapshot,
+    only_monitor: Option<u8>,
+) -> DisplayTopologySnapshot {
+    let Some(target_id) = only_monitor else {
+        return snapshot.clone();
+    };
+    let mut filtered = snapshot.clone();
+    filtered.monitors.retain(|m| m.monitor_id == target_id);
+    filtered
+}
+
+#[cfg(windows)]
+fn sample_process_cpu_time_us() -> u64 {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    let mut creation = FILETIME::default();
+    let mut exit = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    let ok = unsafe {
+        GetProcessTimes(
+            GetCurrentProcess(),
+            &mut creation,
+            &mut exit,
+            &mut kernel,
+            &mut user,
+        )
+    };
+    if ok.is_ok() {
+        let k = ((kernel.dwHighDateTime as u64) << 32) | (kernel.dwLowDateTime as u64);
+        let u = ((user.dwHighDateTime as u64) << 32) | (user.dwLowDateTime as u64);
+        // FILETIME is in 100-ns units -> divide by 10 for microseconds
+        (k + u) / 10
+    } else {
+        0
+    }
+}
+
+#[cfg(not(windows))]
+fn sample_process_cpu_time_us() -> u64 {
+    0
+}
+
 fn run_full_host_daemon(
     codec: VideoCodec,
     override_bitrate_mbps: Option<u32>,
     fps: u32,
     hostname: String,
     audio_frame_duration: OpusFrameDurationMs,
+    only_monitor: Option<u8>,
+    enable_audio: bool,
 ) -> Result<(), HostError> {
-    let initial = enumerate_display_topology(1)?;
+    let initial_raw = enumerate_display_topology(1)?;
+    let initial = filter_topology_for_monitor(&initial_raw, only_monitor);
     log_topology_snapshot(&initial);
 
     let shared = Arc::new(HostSessionShared::new(initial.clone(), codec));
     let mut net_server = HostNetworkServer::start(hostname, Arc::clone(&shared))?;
 
-    let (_watcher, topo_rx) = DisplayChangeWatcher::spawn(initial.clone())?;
+    let (_watcher, topo_rx) = DisplayChangeWatcher::spawn(initial_raw)?;
     let (mut capture_mgr, cap_rx) = CaptureManager::new(CaptureConfig {
         target_fps: fps,
         static_keepalive_ms: 1000,
         cursor_mode: CursorMode::SeparateSprite,
     });
-    capture_mgr.start_all(&initial, None)?;
+    capture_mgr.start_all(&initial, only_monitor)?;
 
     let mut encode_mgr = EncodePipelineManager::new(codec, fps, override_bitrate_mbps);
     encode_mgr.register_monitors(&initial.monitors);
 
-    let mut audio_session = match WasapiLoopbackWorker::spawn(AudioCaptureConfig {
-        frame_duration: audio_frame_duration,
-        ..Default::default()
-    }) {
-        Ok((worker, rx)) => Some((worker, rx)),
-        Err(e) => {
-            warn!("WASAPI audio unavailable ({e}); streaming video-only");
-            None
+    let mut audio_session = if enable_audio {
+        match WasapiLoopbackWorker::spawn(AudioCaptureConfig {
+            frame_duration: audio_frame_duration,
+            ..Default::default()
+        }) {
+            Ok((worker, rx)) => Some((worker, rx)),
+            Err(e) => {
+                warn!("WASAPI audio unavailable ({e}); streaming video-only");
+                None
+            }
         }
+    } else {
+        None
     };
+
+    let logical_cpus = std::thread::available_parallelism()
+        .map(|n| n.get() as f64)
+        .unwrap_or(1.0);
 
     info!(
         codec = ?codec,
         fps,
+        only_monitor = ?only_monitor,
         audio_enabled = audio_session.is_some(),
         "QuadDesk Windows 11 Host Daemon LIVE — Discovery UDP:9940 | Control/SendInput TCP:9941 | Media UDP:9942"
     );
 
     let mut last_report = Instant::now();
+    let mut last_cpu_us = sample_process_cpu_time_us();
+    let mut interval_per_monitor: std::collections::HashMap<u8, (u64, u64)> =
+        std::collections::HashMap::new();
+    let mut interval_audio_packets: u64 = 0;
+    let mut interval_audio_bytes: u64 = 0;
+
     loop {
         // 1. Live WM_DISPLAYCHANGE topology sync
         while let Ok(topo_event) = topo_rx.try_recv() {
-            shared.update_topology(topo_event.snapshot.clone());
+            let filtered = filter_topology_for_monitor(&topo_event.snapshot, only_monitor);
+            shared.update_topology(filtered.clone());
             for changed in &topo_event.diff.geometry_changed {
                 encode_mgr.drop_monitor(changed.monitor_id);
             }
-            encode_mgr.register_monitors(&topo_event.snapshot.monitors);
-            capture_mgr.apply_topology_update(&topo_event.snapshot, &topo_event.diff, None);
+            encode_mgr.register_monitors(&filtered.monitors);
+            capture_mgr.apply_topology_update(&filtered, &topo_event.diff, only_monitor);
         }
 
         // 2. Service immediate IDR keyframe requests received over TCP :9941
@@ -604,28 +679,43 @@ fn run_full_host_daemon(
             encode_mgr.request_keyframe(mon_id);
         }
 
-        // 3. Stream QPC-stamped Opus audio packets over UDP :9942
+        let client_connected = shared.client_udp_target().is_some();
+
+        // 3. Stream QPC-stamped WASAPI Opus audio packets over UDP :9942 (pre-capture drain)
         if let Some((_, ref audio_rx)) = audio_session {
             while let Ok(audio_pkt) = audio_rx.try_recv() {
-                net_server.send_media_datagram(&audio_pkt.udp_datagram);
+                if client_connected {
+                    net_server.send_media_datagram(&audio_pkt.udp_datagram);
+                    interval_audio_packets += 1;
+                    interval_audio_bytes += audio_pkt.opus_bytes_len as u64;
+                }
             }
         }
 
         // 4. Encode zero-copy VRAM frames on ASIC and stream MTU-safe UDP :9942 video chunks
-        match cap_rx.recv_timeout(Duration::from_millis(8)) {
+        match cap_rx.recv_timeout(Duration::from_millis(4)) {
             Ok(CaptureEvent::GpuFrame {
                 frame, force_idr, ..
-            }) => match encode_mgr.encode_and_packetize(&frame, force_idr) {
-                Ok(Some((_unit, datagrams))) => {
-                    for pkt in &datagrams {
-                        net_server.send_media_datagram(pkt);
+            }) => {
+                if !client_connected {
+                    continue;
+                }
+                let mon_id = frame.meta.monitor_id;
+                match encode_mgr.encode_and_packetize(&frame, force_idr) {
+                    Ok(Some((unit, datagrams))) => {
+                        let entry = interval_per_monitor.entry(mon_id).or_insert((0, 0));
+                        entry.0 += 1;
+                        entry.1 += unit.nal_bytes.len() as u64;
+                        for pkt in &datagrams {
+                            net_server.send_media_datagram(pkt);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        error!(monitor_id = mon_id, "ASIC encode error: {e}");
                     }
                 }
-                Ok(None) => {}
-                Err(e) => {
-                    error!(monitor_id = frame.meta.monitor_id, "ASIC encode error: {e}");
-                }
-            },
+            }
             Ok(CaptureEvent::FastRecovered { monitor_id, .. }) => {
                 encode_mgr.request_keyframe(monitor_id);
             }
@@ -637,13 +727,80 @@ fn run_full_host_daemon(
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
 
-        if last_report.elapsed() >= Duration::from_secs(5) {
+        // 5. Post-capture audio drain keeps 10 ms Opus UDP pacing jitter <= 4 ms
+        if let Some((_, ref audio_rx)) = audio_session {
+            while let Ok(audio_pkt) = audio_rx.try_recv() {
+                if client_connected {
+                    net_server.send_media_datagram(&audio_pkt.udp_datagram);
+                    interval_audio_packets += 1;
+                    interval_audio_bytes += audio_pkt.opus_bytes_len as u64;
+                }
+            }
+        }
+
+        let elapsed = last_report.elapsed();
+        if elapsed >= Duration::from_secs(5) {
+            let secs = elapsed.as_secs_f64().max(0.001);
+            let now_cpu_us = sample_process_cpu_time_us();
+            let cpu_pct = ((now_cpu_us.saturating_sub(last_cpu_us) as f64)
+                / (secs * 1_000_000.0 * logical_cpus))
+                * 100.0;
+
+            let mut total_bytes: u64 = 0;
+            let mut per_mon_summary: Vec<(u8, String)> = interval_per_monitor
+                .iter()
+                .map(|(&id, &(frames, bytes))| {
+                    total_bytes += bytes;
+                    let m_fps = (frames as f64) / secs;
+                    let m_mbps = ((bytes as f64) * 8.0) / (secs * 1_000_000.0);
+                    (id, format!("m{id}={m_fps:.1}fps/{m_mbps:.1}Mbps"))
+                })
+                .collect();
+            per_mon_summary.sort_by_key(|(id, _)| *id);
+            let breakdown = if per_mon_summary.is_empty() {
+                "idle".to_string()
+            } else {
+                per_mon_summary
+                    .into_iter()
+                    .map(|(_, s)| s)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            };
+
+            let total_mbps = ((total_bytes as f64) * 8.0) / (secs * 1_000_000.0);
+            let audio_pps = (interval_audio_packets as f64) / secs;
+            let audio_kbps = ((interval_audio_bytes as f64) * 8.0) / (secs * 1_000.0);
+            let audio_qpc_us = audio_session
+                .as_ref()
+                .map(|(w, _)| w.stats_snapshot().last_qpc_us)
+                .unwrap_or(0);
+            let cap_stats = capture_mgr.stats_snapshot();
+            let total_static_skipped: u64 =
+                cap_stats.iter().map(|s| s.frames_skipped_static).sum();
+            let total_dxgi_recoveries: u64 =
+                cap_stats.iter().map(|s| s.access_lost_fast_recoveries).sum();
             let client_str = shared
                 .client_udp_target()
                 .map(|a| a.to_string())
                 .unwrap_or_else(|| "waiting for Quest/Android client".to_string());
-            info!(client = %client_str, "QuadDesk host status");
+            info!(
+                client = %client_str,
+                active_monitors = capture_mgr.active_monitor_count(),
+                total_bitrate_mbps = format!("{total_mbps:.2}"),
+                audio_pps = format!("{audio_pps:.1}"),
+                audio_kbps = format!("{audio_kbps:.1}"),
+                audio_qpc_us,
+                static_skipped = total_static_skipped,
+                dxgi_recoveries = total_dxgi_recoveries,
+                host_cpu_pct = format!("{cpu_pct:.2}%"),
+                monitors = %breakdown,
+                "QuadDesk multi-monitor + WASAPI Opus host status"
+            );
             last_report = Instant::now();
+            last_cpu_us = now_cpu_us;
+            interval_per_monitor.clear();
+            interval_audio_packets = 0;
+            interval_audio_bytes = 0;
         }
     }
 

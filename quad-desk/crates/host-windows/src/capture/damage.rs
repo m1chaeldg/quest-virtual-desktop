@@ -147,6 +147,47 @@ impl DamageThrottleController {
     }
 }
 
+/// Escalating recovery policy for `DXGI_ERROR_ACCESS_LOST` (UAC prompts, Lock Screen,
+/// fullscreen DX12 transitions, or MttVDD adapter resets).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum AccessLostRecoveryAction {
+    /// Re-open `IDXGIOutputDuplication` on the existing `ID3D11Device` (fastest, < 50 ms).
+    FastReopenDuplication { backoff_ms: u64 },
+    /// Escalate to rebuilding `ID3D11Device` + `IDXGIOutputDuplication` after repeated fast failures.
+    RebuildDeviceAndDuplicator { backoff_ms: u64 },
+}
+
+#[derive(Copy, Clone, Debug, Default)]
+pub struct AccessLostRecoveryPolicy {
+    consecutive_failures: u32,
+}
+
+impl AccessLostRecoveryPolicy {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn consecutive_failures(&self) -> u32 {
+        self.consecutive_failures
+    }
+
+    /// Records a `DXGI_ERROR_ACCESS_LOST` occurrence and selects the next recovery strategy.
+    pub fn next_action(&mut self) -> AccessLostRecoveryAction {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        match self.consecutive_failures {
+            1 => AccessLostRecoveryAction::FastReopenDuplication { backoff_ms: 25 },
+            2 => AccessLostRecoveryAction::FastReopenDuplication { backoff_ms: 100 },
+            3 => AccessLostRecoveryAction::RebuildDeviceAndDuplicator { backoff_ms: 200 },
+            _ => AccessLostRecoveryAction::RebuildDeviceAndDuplicator { backoff_ms: 500 },
+        }
+    }
+
+    /// Resets escalation state immediately once capture resumes cleanly.
+    pub fn record_recovered(&mut self) {
+        self.consecutive_failures = 0;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -215,5 +256,58 @@ mod tests {
             now_us: 1_200_000,
         });
         assert_eq!(d_keepalive, CaptureDecision::SendKeepalive);
+    }
+
+    #[test]
+    fn static_monitor_enters_deep_idle_sleep_and_recovers_after_access_lost() {
+        let mut ctrl = DamageThrottleController::new(60, 1000);
+        // Prime with 1 damaged frame
+        let _ = ctrl.evaluate(DamageSample {
+            has_desktop_frame: true,
+            total_metadata_bytes: 64,
+            dirty_rect_count: 1,
+            move_rect_count: 0,
+            pointer_updated: false,
+            force_keyframe: false,
+            now_us: 10_000,
+        });
+        assert_eq!(ctrl.recommended_acquire_timeout_ms(), 16);
+
+        // 10 consecutive static ticks -> enters StaticIdle with 100ms power-saving sleep timeout
+        for i in 1..=10 {
+            let dec = ctrl.evaluate(DamageSample {
+                has_desktop_frame: false,
+                total_metadata_bytes: 0,
+                dirty_rect_count: 0,
+                move_rect_count: 0,
+                pointer_updated: false,
+                force_keyframe: false,
+                now_us: 10_000 + i * 20_000,
+            });
+            assert_eq!(dec, CaptureDecision::SkipStatic);
+        }
+        assert_eq!(ctrl.activity(), MonitorActivityState::StaticIdle);
+        assert_eq!(ctrl.recommended_acquire_timeout_ms(), 100);
+
+        // ACCESS_LOST escalates fast reopen -> full device rebuild with capped backoff
+        let mut policy = AccessLostRecoveryPolicy::new();
+        assert_eq!(
+            policy.next_action(),
+            AccessLostRecoveryAction::FastReopenDuplication { backoff_ms: 25 }
+        );
+        assert_eq!(
+            policy.next_action(),
+            AccessLostRecoveryAction::FastReopenDuplication { backoff_ms: 100 }
+        );
+        assert_eq!(
+            policy.next_action(),
+            AccessLostRecoveryAction::RebuildDeviceAndDuplicator { backoff_ms: 200 }
+        );
+        assert_eq!(
+            policy.next_action(),
+            AccessLostRecoveryAction::RebuildDeviceAndDuplicator { backoff_ms: 500 }
+        );
+        policy.record_recovered();
+        assert_eq!(policy.consecutive_failures(), 0);
     }
 }

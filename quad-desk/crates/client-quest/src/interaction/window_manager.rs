@@ -14,8 +14,9 @@ use quad_desk_protocol::{CompactControlPacket, SpatialQuadLayout};
 
 use crate::compositor::{arc_quad_pose, LaserRaySpec, MonitorLayerSurface};
 use crate::interaction::raycast::{
-    aim_ray_from_location, quat_conjugate, quat_mul, quat_normalize, quat_rotate_vec3,
-    raycast_monitors, vec3_add, vec3_scale, vec3_sub, MonitorRayHit, RaycastQuadTarget,
+    aim_ray_from_location, intersect_ray_with_cylinder, intersect_ray_with_quad, quat_conjugate,
+    quat_mul, quat_normalize, quat_rotate_vec3, vec3_add, vec3_scale, vec3_sub, MonitorRayHit,
+    RaycastQuadTarget,
 };
 
 pub const MOUSE_BUTTON_LEFT_BIT: u32 = 1 << 0;
@@ -44,6 +45,9 @@ pub struct ControllerFrameInput {
     /// Thumbstick vertical axis `[-1.0..+1.0]` (+1 = up, -1 = down).
     /// Scrolls when pointing; scales `XrExtent2Df` when holding Grip.
     pub thumbstick_y: f32,
+    /// A button clicked -> Edge-triggered toggle switching hovered/grabbed monitor between
+    /// flat (`XrCompositionLayerQuad`) and curved (`XrCompositionLayerCylinderKHR`).
+    pub toggle_curved_clicked: bool,
     /// Frame delta time in seconds (e.g., `1.0 / 90.0`).
     pub dt_sec: f32,
 }
@@ -127,21 +131,25 @@ struct ActiveGrab {
 /// Output produced each frame by `SpatialWindowManager::update_frame`.
 #[derive(Clone, Debug, Default)]
 pub struct InteractionFrameOutput {
-    /// Closest ray hit against a monitor quad inside `[0.0..1.0]` UV bounds (if not grabbing).
+    /// Closest ray hit against a monitor quad/cylinder inside `[0.0..1.0]` UV bounds (if not grabbing).
     pub hovered_hit: Option<MonitorRayHit>,
     /// Monitor currently locked to the controller via Grip (if any).
     pub grabbed_monitor_id: Option<u8>,
+    /// Set when the user pressed the layer toggle (`(monitor_id, now_curved_cylinder)`).
+    pub toggled_curved_monitor: Option<(u8, bool)>,
     /// Outbound TCP `:9941` control packets (`PointerEvent` and/or `LayoutUpdate`) to send now.
     pub outbound_packets: Vec<CompactControlPacket>,
     /// Optional thin 3D laser beam for Section 4C Layer N+1 minimal overlay.
     pub laser_ray: Option<LaserRaySpec>,
 }
 
-/// Manages 3D monitor poses/extents, raycast hit-testing, Grip drag locking, and thumbstick scaling.
+/// Manages 3D monitor poses/extents, raycast hit-testing, Grip drag locking, thumbstick scaling,
+/// and per-monitor Flat (`Quad`) ↔ Curved (`Cylinder`) layer toggling.
 #[derive(Default)]
 pub struct SpatialWindowManager {
     monitors: Vec<ManagedMonitor>,
     active_grab: Option<ActiveGrab>,
+    prev_toggle_curved_clicked: bool,
 }
 
 impl SpatialWindowManager {
@@ -149,6 +157,7 @@ impl SpatialWindowManager {
         Self {
             monitors,
             active_grab: None,
+            prev_toggle_curved_clicked: false,
         }
     }
 
@@ -162,6 +171,19 @@ impl SpatialWindowManager {
 
     pub fn grabbed_monitor_id(&self) -> Option<u8> {
         self.active_grab.map(|g| g.monitor_id)
+    }
+
+    /// Toggles `monitor_id` between flat (`XrCompositionLayerQuad`) and curved
+    /// (`XrCompositionLayerCylinderKHR`), returning `(new_curved_state, LayoutUpdate)`.
+    pub fn toggle_monitor_curved(&mut self, monitor_id: u8) -> Option<(bool, CompactControlPacket)> {
+        let mon = self.monitors.iter_mut().find(|m| m.monitor_id == monitor_id)?;
+        mon.curved_cylinder = !mon.curved_cylinder;
+        let now_curved = mon.curved_cylinder;
+        let pkt = CompactControlPacket::LayoutUpdate {
+            layout: mon.to_spatial_layout(),
+            enabled: true,
+        };
+        Some((now_curved, pkt))
     }
 
     /// Builds Section 4C `MonitorLayerSurface` descriptors carrying each monitor's live dragged
@@ -195,6 +217,8 @@ impl SpatialWindowManager {
     ///    whenever the ray intersects inside `[0.0..1.0]` UV bounds.
     pub fn update_frame(&mut self, input: ControllerFrameInput) -> InteractionFrameOutput {
         let mut out = InteractionFrameOutput::default();
+        let toggle_curved_edge = input.toggle_curved_clicked && !self.prev_toggle_curved_clicked;
+        self.prev_toggle_curved_clicked = input.toggle_curved_clicked;
 
         let Some((ray_origin, ray_dir)) = aim_ray_from_location(&input.aim_location) else {
             // Lost controller tracking -> release any active grab cleanly
@@ -259,6 +283,15 @@ impl SpatialWindowManager {
                         };
                     }
 
+                    if toggle_curved_edge {
+                        mon.curved_cylinder = !mon.curved_cylinder;
+                        out.toggled_curved_monitor = Some((mon.monitor_id, mon.curved_cylinder));
+                        out.outbound_packets.push(CompactControlPacket::LayoutUpdate {
+                            layout: mon.to_spatial_layout(),
+                            enabled: true,
+                        });
+                    }
+
                     out.grabbed_monitor_id = Some(mon.monitor_id);
                     out.laser_ray = Some(LaserRaySpec {
                         origin: ray_origin,
@@ -271,18 +304,34 @@ impl SpatialWindowManager {
             }
         }
 
-        // Not currently grabbing -> raycast against all virtual monitor 3D quad planes
-        let targets: Vec<RaycastQuadTarget> = self
-            .monitors
-            .iter()
-            .map(|m| RaycastQuadTarget {
-                monitor_id: m.monitor_id,
-                pose: m.pose,
-                size: m.size,
-            })
-            .collect();
+        // Not currently grabbing -> raycast against all virtual monitors (flat Quad or curved Cylinder)
+        let mut closest_hit: Option<MonitorRayHit> = None;
+        for m in &self.monitors {
+            let hit = if m.curved_cylinder {
+                let layout = m.to_spatial_layout();
+                intersect_ray_with_cylinder(ray_origin, ray_dir, &layout, m.pose.position.y)
+            } else {
+                let target = RaycastQuadTarget {
+                    monitor_id: m.monitor_id,
+                    pose: m.pose,
+                    size: m.size,
+                };
+                intersect_ray_with_quad(ray_origin, ray_dir, &target)
+            };
+            if let Some(h) = hit {
+                if closest_hit.map_or(true, |b| h.distance_m < b.distance_m) {
+                    closest_hit = Some(h);
+                }
+            }
+        }
 
-        if let Some(hit) = raycast_monitors(ray_origin, ray_dir, &targets) {
+        if let Some(hit) = closest_hit {
+            if toggle_curved_edge {
+                if let Some((now_curved, pkt)) = self.toggle_monitor_curved(hit.monitor_id) {
+                    out.toggled_curved_monitor = Some((hit.monitor_id, now_curved));
+                    out.outbound_packets.push(pkt);
+                }
+            }
             // Grip pressed while pointing at a monitor -> start 6-DoF grab lock immediately!
             if input.grip_held {
                 if let Some(mon) = self.monitor(hit.monitor_id) {
@@ -398,6 +447,7 @@ mod tests {
             middle_click: false,
             grip_held: false,
             thumbstick_y: 0.0,
+            toggle_curved_clicked: false,
             dt_sec: 1.0 / 90.0,
         });
 
@@ -431,6 +481,7 @@ mod tests {
             middle_click: false,
             grip_held: true,
             thumbstick_y: 0.0,
+            toggle_curved_clicked: false,
             dt_sec: 1.0 / 60.0,
         });
         assert_eq!(out1.grabbed_monitor_id, Some(0));
@@ -444,6 +495,7 @@ mod tests {
             middle_click: false,
             grip_held: true,
             thumbstick_y: 1.0,
+            toggle_curved_clicked: false,
             dt_sec: 0.1,
         });
         assert_eq!(out2.grabbed_monitor_id, Some(0));
@@ -463,6 +515,7 @@ mod tests {
             middle_click: false,
             grip_held: false,
             thumbstick_y: 0.0,
+            toggle_curved_clicked: false,
             dt_sec: 1.0 / 60.0,
         });
         assert_eq!(out3.grabbed_monitor_id, None);
@@ -470,5 +523,67 @@ mod tests {
             .outbound_packets
             .iter()
             .any(|p| matches!(p, CompactControlPacket::LayoutUpdate { .. })));
+    }
+
+    #[test]
+    fn a_button_toggles_monitor_between_flat_quad_and_curved_cylinder_once_per_press() {
+        let mut mgr = SpatialWindowManager::new(vec![center_monitor()]);
+        assert!(!mgr.monitor(0).unwrap().curved_cylinder);
+
+        // Press A while pointing at Monitor 0 -> switches to Curved Cylinder + emits LayoutUpdate
+        let press = mgr.update_frame(ControllerFrameInput {
+            aim_location: valid_location([0.0, 0.0, 0.0], 0.0),
+            primary_click: false,
+            secondary_click: false,
+            middle_click: false,
+            grip_held: false,
+            thumbstick_y: 0.0,
+            toggle_curved_clicked: true,
+            dt_sec: 1.0 / 90.0,
+        });
+        assert_eq!(press.toggled_curved_monitor, Some((0, true)));
+        assert!(mgr.monitor(0).unwrap().curved_cylinder);
+        assert!(press.outbound_packets.iter().any(|p| matches!(
+            p,
+            CompactControlPacket::LayoutUpdate { layout, .. } if layout.curved_cylinder
+        )));
+
+        // Holding A on next frame does NOT flicker back to flat
+        let hold = mgr.update_frame(ControllerFrameInput {
+            aim_location: valid_location([0.0, 0.0, 0.0], 0.0),
+            primary_click: false,
+            secondary_click: false,
+            middle_click: false,
+            grip_held: false,
+            thumbstick_y: 0.0,
+            toggle_curved_clicked: true,
+            dt_sec: 1.0 / 90.0,
+        });
+        assert_eq!(hold.toggled_curved_monitor, None);
+        assert!(mgr.monitor(0).unwrap().curved_cylinder);
+
+        // Release A then press again -> toggles cleanly back to Flat Quad
+        let _ = mgr.update_frame(ControllerFrameInput {
+            aim_location: valid_location([0.0, 0.0, 0.0], 0.0),
+            primary_click: false,
+            secondary_click: false,
+            middle_click: false,
+            grip_held: false,
+            thumbstick_y: 0.0,
+            toggle_curved_clicked: false,
+            dt_sec: 1.0 / 90.0,
+        });
+        let press2 = mgr.update_frame(ControllerFrameInput {
+            aim_location: valid_location([0.0, 0.0, 0.0], 0.0),
+            primary_click: false,
+            secondary_click: false,
+            middle_click: false,
+            grip_held: false,
+            thumbstick_y: 0.0,
+            toggle_curved_clicked: true,
+            dt_sec: 1.0 / 90.0,
+        });
+        assert_eq!(press2.toggled_curved_monitor, Some((0, false)));
+        assert!(!mgr.monitor(0).unwrap().curved_cylinder);
     }
 }

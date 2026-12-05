@@ -57,6 +57,8 @@ pub struct MonitorDuplicator {
     /// Double-buffered GPU VRAM textures (never staged/mapped to CPU RAM).
     vram_ring: [windows::Win32::Graphics::Direct3D11::ID3D11Texture2D; 2],
     next_slot: usize,
+    last_valid_slot: usize,
+    has_valid_vram_frame: bool,
     metadata_buf: Vec<u8>,
     cursor_tracker: HardwareCursorTracker,
     expected_width: u32,
@@ -167,6 +169,8 @@ impl MonitorDuplicator {
             duplication: Some(duplication),
             vram_ring,
             next_slot: 0,
+            last_valid_slot: 0,
+            has_valid_vram_frame: false,
             metadata_buf: Vec::with_capacity(4096),
         })
     }
@@ -269,6 +273,8 @@ impl MonitorDuplicator {
                     self.context
                         .CopyResource(&self.vram_ring[slot], &acquired_tex);
                 }
+                self.last_valid_slot = slot;
+                self.has_valid_vram_frame = true;
                 self.next_slot = (self.next_slot + 1) % self.vram_ring.len();
             }
         }
@@ -291,6 +297,32 @@ impl MonitorDuplicator {
             texture: self.vram_ring[slot].clone(),
             device: self.device.clone(),
         }))
+    }
+
+    /// Re-emits the last resident VRAM `ID3D11Texture2D` when a Quest client connects or requests
+    /// an IDR keyframe while this monitor is completely static (0 dirty rects).
+    pub fn clone_last_vram_frame(&self) -> Option<GpuCapturedFrame> {
+        if !self.has_valid_vram_frame {
+            return None;
+        }
+        let slot = self.last_valid_slot;
+        let meta = AcquiredFrameMeta {
+            monitor_id: self.monitor.monitor_id,
+            width: self.expected_width,
+            height: self.expected_height,
+            timestamp_us: qpc_now_us(),
+            has_desktop_frame: true,
+            total_metadata_bytes: 0,
+            dirty_rect_count: 0,
+            move_rect_count: 0,
+            cursor: CursorFrameDelta::default(),
+            vram_slot: slot,
+        };
+        Some(GpuCapturedFrame {
+            meta,
+            texture: self.vram_ring[slot].clone(),
+            device: self.device.clone(),
+        })
     }
 
     /// Fast recovery path for `DXGI_ERROR_ACCESS_LOST` (frequent on MttVDD / secure desktop).
@@ -357,5 +389,9 @@ impl MonitorDuplicator {
 
     pub fn recover_fast(&mut self) -> Result<(), HostError> {
         Err(HostError::UnsupportedPlatform)
+    }
+
+    pub fn clone_last_vram_frame(&self) -> Option<GpuCapturedFrame> {
+        None
     }
 }

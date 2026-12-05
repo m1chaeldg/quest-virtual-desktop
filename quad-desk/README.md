@@ -130,6 +130,82 @@ cargo test -p quad-desk-client-quest
   - Windows PowerShell: `.\android\build-quest-apk.ps1` (or `.\android\build-quest-apk.ps1 -StaticLoader`)
   - Linux / macOS: `./android/build-quest-apk.sh` (or `./android/build-quest-apk.sh --static`)
 
+## Milestone 1 — Single-Monitor Zero-Copy Video Pipeline Verification
+
+1. **Start Windows 11 Host (Monitor 0, ASIC HEVC, 60 FPS, zero-copy VRAM):**
+   ```powershell
+   cargo run --release -p quad-desk-host-windows -- serve --monitor 0 --codec hevc --fps 60 --no-audio
+   ```
+   Logs live `fps`, `bitrate_mbps`, and `host_cpu_pct` every 5 seconds (target: `60.0 FPS` at `< 3%` host CPU).
+2. **Build & Sideload Quest 3 APK:**
+   ```powershell
+   .\android\build-quest-apk.ps1
+   adb install -r .\android\app\build\outputs\apk\release\app-release.apk
+   ```
+3. **Launch QuadDesk on Quest 3:**
+   `android_main` starts headless Vulkan2 OpenXR (`XR_FB_passthrough` Layer 0), auto-discovers the Windows host on UDP `9940`, negotiates HEVC Monitor 0 on TCP `9941`, binds 1 `XrCompositionLayerQuad` directly to `XR_KHR_android_surface_swapchain` + `AMediaCodec`, and logs `monitor0_decoded_fps` via `adb logcat -s QuadDeskQuest`.
+
+## Milestone 2 — Multi-Monitor Scaling (3–4 Virtual Displays in an Arc)
+
+1. **Install MttVDD & Provision 3–4 Virtual Displays on Windows 11:**
+   Install **Virtual Display Driver (MttVDD / MikeTheTech)**, then generate `vdd_settings.xml` for 3 or 4 virtual displays (1080p or 1440p @ 60 Hz):
+   ```powershell
+   cargo run --release -p quad-desk-host-windows -- generate-mttvdd --monitors 4 --width 2560 --height 1440 --refresh-hz 60 --output C:\VirtualDisplayDriver\vdd_settings.xml
+   ```
+   Restart the MttVDD adapter (or toggle it in Device Manager) and verify Windows detects all virtual displays with:
+   ```powershell
+   cargo run --release -p quad-desk-host-windows -- topology
+   ```
+2. **Start Multi-Monitor Windows 11 Host Daemon (`HashMap<u8, MonitorStreamWorker>` + `HashMap<u8, MonitorEncodeSlot>`):**
+   ```powershell
+   cargo run --release -p quad-desk-host-windows -- serve --codec hevc --fps 60
+   ```
+   Every virtual display runs its own VRAM-only DXGI Desktop Duplication thread and hardware NVENC/AMF/QSV encode slot with dirty-rect idle throttling. Live 5-second telemetry logs per-monitor throughput (`m0=60.0fps/18.2Mbps m1=0.0fps/0.0Mbps m2=...`), `active_monitors`, and `host_cpu_pct`.
+3. **Launch Quest 3 Multi-Monitor Client (`HashMap<u8, MonitorStream>`):**
+   Build and install the APK (`.\android\build-quest-apk.ps1`), then open QuadDesk on Quest 3:
+   - `MultiMonitorQuestRuntime` negotiates up to 4 displays over TCP `9941` (automatically clamped to `max_layer_count - 1` so Layer 0 `XR_FB_passthrough` is preserved).
+   - Allocates one independent zero-copy `(XrSwapchain, ANativeWindow, AMediaCodec)` + `XrCompositionLayerQuad` inside `HashMap<u8, MonitorStream>` per display.
+   - Floats all 3–4 monitors in a comfortable curved arc (`-34° / 0° / +34°` for 3 monitors, `-46° / -15° / +15° / +46°` for 4 monitors at `1.30m` radius) and logs per-monitor decoded FPS (`m0=... m1=... m2=... m3=...`) in `adb logcat -s QuadDeskQuest`.
+
+## Milestone 3 — YouTube & Media Audio Sync
+
+1. **Start Windows 11 Host with WASAPI Loopback → Opus 128 kbps → UDP `:9942` Enabled (default):**
+   ```powershell
+   cargo run --release -p quad-desk-host-windows -- serve --codec hevc --fps 60 --audio-frame-ms 10
+   ```
+   WASAPI Loopback captures default Windows playback audio at 48 kHz stereo, stamps every 10 ms Opus packet with the shared Windows `QueryPerformanceCounter` clock, and drains UDP `:9942` within `<= 4 ms` pacing jitter. Live telemetry reports `audio_pps` (`~100.0`), `audio_kbps` (`~128.0`), `audio_qpc_us`, and per-monitor video FPS.
+2. **Play a 60 FPS YouTube Video on Monitor 1 in Quest 3:**
+   - The Quest UDP `:9942` demux thread routes `stream_type == 1` Opus packets lock-free into the dedicated `OboeAudioPlayer` (`AAudio` `PerformanceMode::LowLatency` + `OpusUdpDecoder` with PLC + 20–40 ms `AudioJitterBuffer`).
+   - Every decoded video frame on Monitor 1 (or any active virtual display) updates the shared lock-free `AvClockAnchor`. If A/V drift exceeds `±25 ms`, `AudioJitterBuffer` smoothly drift-corrects playback rate (`1.0 ± 0.8%`) without audible pitch steps.
+   - Verify live sync in `adb logcat -s QuadDeskQuest`: `m1=60.0fps`, `audio_buf_ms=25..35`, `av_drift_ms` within `±25 ms`, and `audio_underruns=0`.
+
+## Milestone 4 — Pointer, Keyboard & Quad Manipulation
+
+1. **Ray-Quad Intersection → Windows `SendInput` (Point, Click & Scroll):**
+   - `QuestControllerActions` binds the Meta Quest Touch controller aim pose (`XrSpaceLocation`), Trigger (left click), `B` (right click), thumbstick click (middle click), and thumbstick Y (vertical scroll).
+   - Every frame inside `CompositorFrameLoop::tick_frame_dynamic`, `SpatialWindowManager` intersects the controller `-Z` aim ray against all 3–4 virtual monitors in 3D space and sends `PointerEvent(monitor_id, u, v, buttons_mask, scroll_delta_y)` over `TCP_NODELAY` port `9941`.
+   - `host-windows` maps `(monitor_id, u, v)` into Windows virtual desktop coordinates `(0..=65535)` via `SM_XVIRTUALSCREEN` / `SM_CXVIRTUALSCREEN` and injects atomic events using `SendInput` (`MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK`).
+2. **Keyboard Forwarding (`KeyEvent` → Windows `SendInput`):**
+   - Paired Bluetooth/USB keyboards and Horizon OS soft-keyboard events on Quest 3 are drained from `AndroidApp::input_events_iter()`, mapped by `interaction::keyboard::build_key_event_packet`, and sent over TCP `9941`.
+   - `host-windows` dispatches control/navigation keys and `Ctrl`/`Alt`/`Win` shortcuts (e.g., `Ctrl+C`, `Ctrl+L`, `Alt+Tab`, `Win+D`) via Win32 `wVk`, and printable text via layout-independent `KEYEVENTF_UNICODE`.
+3. **Grip-to-Move & Thumbstick-to-Resize Quads:**
+   - Hold **Grip** while pointing at any monitor quad to lock its `XrPosef` to the controller delta in full 6-DoF and drag it closer, farther, or anywhere around your physical desk with zero 1-frame compositor lag.
+   - While holding **Grip**, push the **thumbstick up/down** to smoothly scale `XrExtent2Df` while preserving the monitor's native aspect ratio; releasing **Grip** sends `LayoutUpdate` over TCP `9941` and locks the quad at its new pose.
+
+## Milestone 5 — Polish & Power Optimization
+
+1. **Dirty-Rect Frame Skipping for Static Monitors (`host-windows`):**
+   - `DirtyRectThrottle` skips hardware encode calls whenever `DXGI_OUTDUPL_FRAME_INFO` reports zero dirty/move rectangles and zero pixel updates, escalating idle monitors to deep `DXGI_ERROR_WAIT_TIMEOUT` sleep (`150 ms` wait intervals) to drop NVENC/AMF/QSV ASIC load to `0%` on static screens.
+   - When a Quest client connects or sends `RequestKeyframe(monitor_id)` while a monitor is completely static, `MonitorDuplicator::clone_last_vram_frame()` immediately re-emits the cached VRAM `ID3D11Texture2D` to the hardware encoder for an instant zero-copy IDR frame without waiting for screen movement.
+   - Live 5-second `serve` telemetry reports `static_skipped` alongside per-monitor FPS and `host_cpu_pct`.
+2. **Automatic `DXGI_ERROR_ACCESS_LOST` Recovery (`host-windows`):**
+   - `AccessLostRecoveryPolicy` handles UAC prompts, Win+L lock screens, resolution/HDR changes, and MttVDD topology resets automatically: attempts 1–2 perform a fast `IDXGIOutputDuplication` reopen (`25 ms` / `100 ms`), and persistent losses escalate to a full `ID3D11Device` + `IDXGIOutputDuplication` rebuild (`200 ms` / `500 ms` capped backoff) followed by an immediate IDR keyframe so Quest 3 resumes seamlessly.
+   - Live telemetry tracks recovery counts via `dxgi_recoveries`.
+3. **Flat (`XrCompositionLayerQuad`) ↔ Curved (`XrCompositionLayerCylinderKHR`) Layer Toggle (`client-quest`):**
+   - Point at any virtual monitor (or hold Grip on it) and press the **A** button (`/user/hand/right/input/a/click`) on the Quest Touch controller to toggle that display on the fly between a flat `XrCompositionLayerQuad` and a curved `XrCompositionLayerCylinderKHR` (gracefully falling back to `Quad` if the runtime lacks `XR_KHR_composition_layer_cylinder`).
+   - `SpatialWindowManager` switches hit-testing automatically to exact ray-cylinder intersection (`intersect_ray_with_cylinder`) when a monitor is curved so pointer clicks remain millimeter-accurate across the arc, and syncs the updated `curved_cylinder` state over TCP `9941` via `LayoutUpdate`.
+
+
 
 
 

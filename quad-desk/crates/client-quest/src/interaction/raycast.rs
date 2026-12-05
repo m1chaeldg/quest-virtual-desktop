@@ -6,6 +6,9 @@
 //! `[0.0..1.0]` (top-left origin matching Windows `SendInput`).
 
 use openxr::sys as xr_sys;
+use quad_desk_protocol::SpatialQuadLayout;
+
+use crate::compositor::arc_cylinder_pose;
 
 /// Maximum laser raycasting distance in meters.
 pub const MAX_RAYCAST_DISTANCE_M: f32 = 10.0;
@@ -108,6 +111,80 @@ pub fn intersect_ray_with_quad(
         distance_m: t,
         hit_point,
     })
+}
+
+/// Intersects a ray `(origin, dir)` with a curved `XrCompositionLayerCylinderKHR` monitor surface
+/// positioned via `arc_cylinder_pose(layout, eye_height_offset_m)`.
+///
+/// Solves the exact inner concave cylinder hit in local space so pointer clicks stay millimeter-
+/// accurate across curved ultrawide displays without flat-chord distortion.
+pub fn intersect_ray_with_cylinder(
+    ray_origin: [f32; 3],
+    ray_dir: [f32; 3],
+    layout: &SpatialQuadLayout,
+    eye_height_offset_m: f32,
+) -> Option<MonitorRayHit> {
+    let radius = layout.distance_m.clamp(0.4, 4.0);
+    let width_m = layout.width_m.clamp(0.3, 4.0);
+    let height_m = layout.height_m.clamp(0.2, 2.5);
+    let central_angle = (width_m / radius).clamp(0.1, core::f32::consts::PI * 0.95);
+
+    let cyl_pose = arc_cylinder_pose(layout, eye_height_offset_m);
+    let cyl_pos = [
+        cyl_pose.position.x,
+        cyl_pose.position.y,
+        cyl_pose.position.z,
+    ];
+    let inv_q = quat_conjugate(quat_normalize(cyl_pose.orientation));
+
+    let local_o = quat_rotate_vec3(inv_q, vec3_sub(ray_origin, cyl_pos));
+    let local_d = quat_rotate_vec3(inv_q, ray_dir);
+
+    // Solve (ox + t*dx)^2 + (oz + t*dz)^2 = R^2 in cylinder local XZ plane
+    let a = local_d[0] * local_d[0] + local_d[2] * local_d[2];
+    if a <= 1e-8 {
+        return None;
+    }
+    let b = 2.0 * (local_o[0] * local_d[0] + local_o[2] * local_d[2]);
+    let c = local_o[0] * local_o[0] + local_o[2] * local_o[2] - radius * radius;
+    let disc = b * b - 4.0 * a * c;
+    if disc < 0.0 {
+        return None;
+    }
+
+    let sqrt_disc = disc.sqrt();
+    let t_candidates = [(-b - sqrt_disc) / (2.0 * a), (-b + sqrt_disc) / (2.0 * a)];
+
+    for t in t_candidates {
+        if t <= 0.0 || t > MAX_RAYCAST_DISTANCE_M {
+            continue;
+        }
+        let hx = local_o[0] + t * local_d[0];
+        let hy = local_o[1] + t * local_d[1];
+        let hz = local_o[2] + t * local_d[2];
+
+        // Require ray to strike the inner concave face facing the viewer (outward dot ray_dir > 0)
+        if hx * local_d[0] + hz * local_d[2] <= 0.0 {
+            continue;
+        }
+
+        // Arc angle theta = 0 at (0, hy, -R); -central_angle/2 = left (u=0), +central_angle/2 = right (u=1)
+        let theta = hx.atan2(-hz);
+        let u = (theta / central_angle) + 0.5;
+        let v = 0.5 - (hy / height_m);
+        if (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v) {
+            let hit_point = vec3_add(ray_origin, vec3_scale(ray_dir, t));
+            return Some(MonitorRayHit {
+                monitor_id: layout.monitor_id,
+                u,
+                v,
+                distance_m: t,
+                hit_point,
+            });
+        }
+    }
+
+    None
 }
 
 /// Raycasts against all active monitors and returns the closest hit inside `[0.0..1.0]` UV bounds.
@@ -268,5 +345,33 @@ mod tests {
         assert_eq!(hit.monitor_id, 2);
         assert!((hit.u - 0.5).abs() < 1e-4);
         assert!((hit.v - 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn curved_cylinder_raycast_maps_center_and_arc_quarters_accurately() {
+        let curved_layout = SpatialQuadLayout {
+            monitor_id: 1,
+            distance_m: 1.30,
+            yaw_deg: 0.0,
+            width_m: 1.30, // central_angle = 1.0 radian exactly
+            height_m: 0.675,
+            curved_cylinder: true,
+        };
+
+        // Dead center along -Z -> u=0.5, v=0.5, distance=1.30m
+        let center = intersect_ray_with_cylinder([0.0, 0.0, 0.0], [0.0, 0.0, -1.0], &curved_layout, 0.0)
+            .expect("center cylinder hit");
+        assert_eq!(center.monitor_id, 1);
+        assert!((center.u - 0.5).abs() < 1e-4);
+        assert!((center.v - 0.5).abs() < 1e-4);
+        assert!((center.distance_m - 1.30).abs() < 1e-4);
+
+        // Aim +0.25 rad right along the cylinder arc -> u = 0.75 exactly
+        let theta = 0.25f32;
+        let dir = vec3_normalize([theta.sin(), 0.0, -theta.cos()]);
+        let right_q = intersect_ray_with_cylinder([0.0, 0.0, 0.0], dir, &curved_layout, 0.0)
+            .expect("right quarter cylinder hit");
+        assert!((right_q.u - 0.75).abs() < 1e-4);
+        assert!((right_q.v - 0.5).abs() < 1e-4);
     }
 }

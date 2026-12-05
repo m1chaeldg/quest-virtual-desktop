@@ -272,8 +272,10 @@ mod win32_wasapi {
         let mut silence_scratch: Vec<f32> = Vec::new();
 
         while !stop_flag.load(Ordering::Acquire) {
-            let wait_res = unsafe { WaitForSingleObject(event, 20) };
-            if wait_res != WAIT_OBJECT_0 {
+            // Wake immediately on WASAPI event or fall back to 10 ms poll for drivers that don't
+            // always signal loopback events during initial stream startup.
+            let wait_res = unsafe { WaitForSingleObject(event, 10) };
+            if wait_res != WAIT_OBJECT_0 && wait_res.0 != 0x0000_0102 {
                 continue;
             }
 

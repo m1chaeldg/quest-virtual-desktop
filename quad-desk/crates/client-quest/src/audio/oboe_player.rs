@@ -102,6 +102,11 @@ impl OboeAudioPlayer {
         let _ = self.packet_tx.try_send(datagram);
     }
 
+    /// Returns a lock-free cloned channel handle for the UDP `:9942` ingress thread.
+    pub fn clone_packet_sender(&self) -> SyncSender<Vec<u8>> {
+        self.packet_tx.clone()
+    }
+
     /// Shared lock-free A/V clock anchor to update whenever `AMediaCodec` renders a video frame.
     pub fn av_clock(&self) -> Arc<AvClockAnchor> {
         Arc::clone(&self.av_clock)

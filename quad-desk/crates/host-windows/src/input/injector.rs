@@ -14,7 +14,40 @@ pub const MOUSE_BUTTON_LEFT: u32 = 1 << 0;
 pub const MOUSE_BUTTON_RIGHT: u32 = 1 << 1;
 pub const MOUSE_BUTTON_MIDDLE: u32 = 1 << 2;
 
+pub const KEY_MOD_SHIFT: u32 = 1 << 0;
+pub const KEY_MOD_CTRL: u32 = 1 << 1;
+pub const KEY_MOD_ALT: u32 = 1 << 2;
+pub const KEY_MOD_META: u32 = 1 << 3;
+
 pub const WHEEL_DELTA: f32 = 120.0;
+
+/// Distinguishes Win32 virtual-key dispatch (control/navigation keys & Ctrl/Alt/Win shortcuts)
+/// from `KEYEVENTF_UNICODE` layout-independent text injection.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum KeyDispatchMode {
+    VirtualKey { vk: u16, extended: bool },
+    Unicode(u16),
+}
+
+pub fn classify_key_dispatch(key_code: u32, modifiers_mask: u32) -> KeyDispatchMode {
+    let has_shortcut_mod = (modifiers_mask & (KEY_MOD_CTRL | KEY_MOD_ALT | KEY_MOD_META)) != 0;
+    let is_control_vk = matches!(
+        key_code,
+        0x08 | 0x09 | 0x0D | 0x10..=0x14 | 0x1B | 0x20..=0x2E | 0x5B | 0x5C | 0x70..=0x87
+    );
+    let is_shortcut_alnum_vk =
+        has_shortcut_mod && matches!(key_code, 0x30..=0x39 | 0x41..=0x5A);
+
+    if is_control_vk || is_shortcut_alnum_vk {
+        let extended = matches!(key_code, 0x21..=0x2E | 0x5B | 0x5C);
+        KeyDispatchMode::VirtualKey {
+            vk: key_code as u16,
+            extended,
+        }
+    } else {
+        KeyDispatchMode::Unicode((key_code & 0xFFFF) as u16)
+    }
+}
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum MouseButtonTransition {
@@ -242,38 +275,36 @@ mod win32_send_input {
         dispatch_inputs(&input)
     }
 
-    pub fn send_key(key_code: u32, is_down: bool, _modifiers_mask: u32) -> Result<(), HostError> {
+    pub fn send_key(key_code: u32, is_down: bool, modifiers_mask: u32) -> Result<(), HostError> {
+        use crate::input::injector::{classify_key_dispatch, KeyDispatchMode};
+
         let mut flags = KEYBD_EVENT_FLAGS(0);
         if !is_down {
             flags |= KEYEVENTF_KEYUP;
         }
 
-        // Standard Win32 VK codes (control keys, F-keys, Win, Tab, Enter, Esc, arrows)
-        // vs printable Unicode characters sent from soft keyboards.
-        let is_win32_vk = matches!(
-            key_code,
-            0x08 | 0x09 | 0x0D | 0x10..=0x14 | 0x1B | 0x20..=0x2E | 0x5B | 0x5C | 0x70..=0x87
-        );
-
-        let ki = if is_win32_vk {
-            if is_extended_vk(key_code) {
-                flags |= KEYEVENTF_EXTENDEDKEY;
+        let ki = match classify_key_dispatch(key_code, modifiers_mask) {
+            KeyDispatchMode::VirtualKey { vk, extended } => {
+                if extended {
+                    flags |= KEYEVENTF_EXTENDEDKEY;
+                }
+                KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(vk),
+                    wScan: 0,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                }
             }
-            KEYBDINPUT {
-                wVk: VIRTUAL_KEY(key_code as u16),
-                wScan: 0,
-                dwFlags: flags,
-                time: 0,
-                dwExtraInfo: 0,
-            }
-        } else {
-            flags |= KEYEVENTF_UNICODE;
-            KEYBDINPUT {
-                wVk: VIRTUAL_KEY(0),
-                wScan: (key_code & 0xFFFF) as u16,
-                dwFlags: flags,
-                time: 0,
-                dwExtraInfo: 0,
+            KeyDispatchMode::Unicode(code_unit) => {
+                flags |= KEYEVENTF_UNICODE;
+                KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(0),
+                    wScan: code_unit,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                }
             }
         };
 
@@ -293,10 +324,6 @@ mod win32_send_input {
             MouseButtonTransition::MiddleDown => MOUSEEVENTF_MIDDLEDOWN,
             MouseButtonTransition::MiddleUp => MOUSEEVENTF_MIDDLEUP,
         }
-    }
-
-    fn is_extended_vk(vk: u32) -> bool {
-        matches!(vk, 0x21..=0x2E | 0x5B | 0x5C)
     }
 
     fn dispatch_inputs(inputs: &[INPUT]) -> Result<(), HostError> {
@@ -394,5 +421,30 @@ mod tests {
         assert_eq!(center_right.pixel_x, 4479);
         assert_eq!(center_right.send_input_abs_x, 65535);
         assert_eq!(scroll_delta_to_wheel_units(-1.0), -120);
+    }
+
+    #[test]
+    fn key_dispatch_distinguishes_shortcuts_navigation_and_unicode_typing() {
+        // Ctrl+C must dispatch as Win32 VK_C (0x43), not KEYEVENTF_UNICODE
+        assert_eq!(
+            classify_key_dispatch(0x43, KEY_MOD_CTRL),
+            KeyDispatchMode::VirtualKey {
+                vk: 0x43,
+                extended: false
+            }
+        );
+        // Right arrow dispatches as extended VK_RIGHT
+        assert_eq!(
+            classify_key_dispatch(0x27, 0),
+            KeyDispatchMode::VirtualKey {
+                vk: 0x27,
+                extended: true
+            }
+        );
+        // Plain typing 'a' dispatches as layout-independent Unicode
+        assert_eq!(
+            classify_key_dispatch(b'a' as u32, 0),
+            KeyDispatchMode::Unicode(b'a' as u16)
+        );
     }
 }

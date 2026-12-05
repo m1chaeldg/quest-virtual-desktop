@@ -28,6 +28,7 @@ pub struct QuestControllerActions {
     middle_click_action: xr::Action<bool>,
     grip_action: xr::Action<f32>,
     thumbstick_y_action: xr::Action<f32>,
+    toggle_curved_action: xr::Action<bool>,
     aim_space: xr_sys::Space,
     locate_space_fn: xr_sys::pfn::LocateSpace,
     destroy_space_fn: xr_sys::pfn::DestroySpace,
@@ -76,12 +77,18 @@ impl QuestControllerActions {
             "Scroll / Resize Thumbstick Y",
             &[],
         )?;
+        let toggle_curved_action = action_set.create_action::<bool>(
+            "toggle_curved_layer",
+            "Toggle Flat Quad / Curved Cylinder Layer",
+            &[],
+        )?;
 
         // Suggest Oculus/Meta Quest Touch controller profile bindings
         let touch_profile =
             instance.string_to_path("/interaction_profiles/oculus/touch_controller")?;
         let aim_binding = instance.string_to_path("/user/hand/right/input/aim/pose")?;
         let trigger_binding = instance.string_to_path("/user/hand/right/input/trigger/value")?;
+        let a_click_binding = instance.string_to_path("/user/hand/right/input/a/click")?;
         let b_click_binding = instance.string_to_path("/user/hand/right/input/b/click")?;
         let stick_click_binding =
             instance.string_to_path("/user/hand/right/input/thumbstick/click")?;
@@ -97,6 +104,7 @@ impl QuestControllerActions {
                 xr::Binding::new(&middle_click_action, stick_click_binding),
                 xr::Binding::new(&grip_action, squeeze_binding),
                 xr::Binding::new(&thumbstick_y_action, stick_y_binding),
+                xr::Binding::new(&toggle_curved_action, a_click_binding),
             ],
         )?;
 
@@ -137,6 +145,7 @@ impl QuestControllerActions {
             middle_click_action,
             grip_action,
             thumbstick_y_action,
+            toggle_curved_action,
             aim_space,
             locate_space_fn: fp.locate_space,
             destroy_space_fn: fp.destroy_space,
@@ -190,6 +199,7 @@ impl QuestControllerActions {
         let thumbstick_y = self.read_float(self.thumbstick_y_action.as_raw())?;
         let secondary_click = self.read_bool(self.secondary_click_action.as_raw())?;
         let middle_click = self.read_bool(self.middle_click_action.as_raw())?;
+        let toggle_curved_clicked = self.read_bool(self.toggle_curved_action.as_raw())?;
 
         let _ = &self.aim_pose_action; // keeps pose action alive with action_set
 
@@ -200,6 +210,7 @@ impl QuestControllerActions {
             middle_click,
             grip_held: grip >= GRIP_HOLD_THRESHOLD,
             thumbstick_y,
+            toggle_curved_clicked,
             dt_sec,
         })
     }
