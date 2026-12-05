@@ -1,0 +1,36 @@
+<resources>
+    <string name="app_name">QuadDesk</string>
+    <string name="nav_hosts">Hosts</string>
+    <string name="nav_desk">Spatial Desk</string>
+    <string name="nav_telemetry">Hardware</string>
+    <string name="nav_protocol">Protocol</string>
+
+    <string name="hero_title">Zero-Copy Multi-Monitor MR</string>
+    <string name="hero_subtitle">Direct HEVC/AV1 Surface Decode • 48 kHz Opus Sync • Ports 9940–9942</string>
+
+    <string name="scan_lan_active">Listening UDP :9940 for QUAD_DESK_HELLO</string>
+    <string name="scan_lan_paused">LAN Discovery Paused</string>
+    <string name="manual_connect_title">Connect to Windows 11 Host</string>
+    <string name="host_ip_label">Host IPv4 Address</string>
+    <string name="control_port_label">TCP Control Port</string>
+    <string name="media_port_label">UDP Media Port</string>
+    <string name="preferred_codec_label">Preferred Video Codec</string>
+    <string name="action_connect">Connect Stream</string>
+    <string name="action_disconnect">Disconnect</string>
+    <string name="action_save_host">Save Host</string>
+    <string name="action_request_idr">Request IDR</string>
+    <string name="action_share_spec">Share Wire Spec</string>
+    <string name="action_copy_spec">Copy Rust Protocol</string>
+
+    <string name="empty_discovered_title">No Windows 11 Hosts Broadcasting Yet</string>
+    <string name="empty_discovered_body">Start host-windows on your Ethernet-connected PC on the same 5 GHz / 6 GHz LAN, or enter its IPv4 address below to open TCP :9941 directly.</string>
+
+    <string name="desk_disconnected_title">Spatial Canvas Ready</string>
+    <string name="desk_disconnected_body">Connect to a QuadDesk Windows 11 host from the Hosts tab to bind MediaCodec hardware surfaces to each virtual display, or customize your ergonomic monitor arc presets below.</string>
+
+    <string name="layer_mode_quad">Flat Quad</string>
+    <string name="layer_mode_cylinder">Curved Cylinder</string>
+    <string name="passthrough_backdrop">MR Passthrough Grid</string>
+    <string name="telemetry_hud_toggle">Telemetry HUD</string>
+    <string name="keyboard_input_hint">Type to inject Win32 SendInput keystrokes…</string>
+</resources>

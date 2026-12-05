@@ -1,0 +1,6 @@
+{
+  "name": "QuadDesk",
+  "description": "Zero-copy multi-monitor mixed-reality desktop streamer client for Android and Meta Quest 3 with HEVC/AV1 hardware decode, low-latency audio sync, and spatial monitor control.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
