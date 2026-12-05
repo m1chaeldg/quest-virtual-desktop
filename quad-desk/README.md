@@ -229,6 +229,23 @@ Configure these repository secrets in GitHub (**Settings → Secrets and variabl
 - `ANDROID_KEY_PASSWORD`: Key password
 - `ANDROID_KEY_ALIAS` *(optional)*: Key alias (defaults to `upload`)
 
+### Auto-Update (`stable`, `prerelease`, `draft`)
+
+- **Windows 11 Host:**
+  ```powershell
+  quad-desk-host update --repo owner/quaddesk --channel stable
+  quad-desk-host update --repo owner/quaddesk --channel prerelease
+  quad-desk-host update --repo owner/quaddesk --channel draft --token $env:GITHUB_TOKEN
+  ```
+- **Meta Quest 3 (One-Command ADB Sideload + Channel Sync):**
+  ```powershell
+  quad-desk-host update-quest --repo owner/quaddesk --channel stable --sync-device-config
+  quad-desk-host update-quest --repo owner/quaddesk --channel prerelease
+  quad-desk-host update-quest --repo owner/quaddesk --channel draft --token $env:GITHUB_TOKEN
+  ```
+- **Meta Quest 3 (On-Device Startup Checker):**
+  `client-quest` reads `/sdcard/Android/data/com.quaddesk.quest/files/update_config.json` (`repo`, `channel`: `stable`/`prerelease`/`draft`, `auto_check`, `github_token`, `open_browser_on_update`) on startup, checks GitHub Releases asynchronously via JNI HTTPS, writes `latest_update_status.json`, and logs status to `adb logcat -s QuadDeskQuest`.
+
 
 
 

@@ -19,6 +19,7 @@ use crate::xr::{QuestXrConfig, QuestXrInstance};
 pub fn android_main(app: AndroidApp) {
     init_android_tracing();
     info!("QuadDesk native Quest 3 OpenXR client starting (android_main)");
+    crate::update::spawn_android_update_check(&app);
 
     // Wait briefly until Android provides the NativeActivity window before creating OpenXR session
     let mut ready = app.native_window().is_some();

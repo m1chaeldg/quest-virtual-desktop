@@ -31,6 +31,7 @@ pub mod error;
 pub mod interaction;
 pub mod net;
 pub mod runtime;
+pub mod update;
 pub mod video;
 pub mod xr;
 
@@ -63,6 +64,11 @@ pub use crate::net::{discover_windows_host, parse_beacon_to_endpoint, Discovered
 pub use crate::runtime::{MultiMonitorQuestRuntime, SingleMonitorQuestRuntime};
 pub use crate::runtime::{
     resolve_arc_layouts, MonitorStream, MonitorStreamTable, DEFAULT_MAX_VIRTUAL_MONITORS,
+};
+pub use crate::update::{
+    evaluate_releases_json, filter_releases_by_channel, is_release_newer, normalize_repo_slug,
+    select_newest_release, GitHubRelease, GitHubReleaseAsset, QuestUpdateChannel,
+    QuestUpdateConfig, QuestUpdateOutcome, SemVer, UPDATE_CONFIG_FILENAME, UPDATE_STATUS_FILENAME,
 };
 pub use crate::video::{
     codec_mime_type, MonitorDecodeMetrics, MonitorDecodeSpec, MonitorVideoPipeline,

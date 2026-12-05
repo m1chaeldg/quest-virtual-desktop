@@ -229,6 +229,37 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         force: bool,
     },
+
+    /// Check for or sideload Meta Quest 3 OpenXR APK updates via ADB (stable, prerelease, or draft).
+    UpdateQuest {
+        /// GitHub repository in owner/repo format (e.g. myorg/quaddesk).
+        #[arg(long)]
+        repo: String,
+
+        /// Release channel to track: stable, prerelease, or draft.
+        #[arg(long, value_enum, default_value_t = UpdateChannelArg::Stable)]
+        channel: UpdateChannelArg,
+
+        /// Optional GitHub token (required for draft or private releases; falls back to GITHUB_TOKEN env var).
+        #[arg(long)]
+        token: Option<String>,
+
+        /// Optional ADB device serial if multiple Quest/Android devices are attached.
+        #[arg(long)]
+        serial: Option<String>,
+
+        /// Only check whether a newer Quest 3 APK is available without installing.
+        #[arg(long, default_value_t = false)]
+        check_only: bool,
+
+        /// Force re-install even when the Quest 3 already runs the latest version.
+        #[arg(long, default_value_t = false)]
+        force: bool,
+
+        /// Sync update_config.json onto the Quest 3 so the headset tracks the same channel on startup.
+        #[arg(long, default_value_t = false)]
+        sync_device_config: bool,
+    },
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -363,6 +394,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         } => {
             run_host_updater(&repo, channel, token, check_only, force)?;
         }
+
+        Commands::UpdateQuest {
+            repo,
+            channel,
+            token,
+            serial,
+            check_only,
+            force,
+            sync_device_config,
+        } => {
+            run_quest_updater(
+                &repo,
+                channel,
+                token,
+                serial,
+                check_only,
+                force,
+                sync_device_config,
+            )?;
+        }
     }
 
     Ok(())
@@ -420,6 +471,68 @@ fn run_host_updater(
     let status = cmd.status()?;
     if !status.success() {
         return Err(format!("Host updater exited with status {status}").into());
+    }
+    Ok(())
+}
+
+fn run_quest_updater(
+    repo: &str,
+    channel: UpdateChannelArg,
+    token: Option<String>,
+    serial: Option<String>,
+    check_only: bool,
+    force: bool,
+    sync_device_config: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let exe_path = std::env::current_exe()?;
+    let install_dir = exe_path
+        .parent()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    let candidates = [
+        install_dir.join("scripts").join("update-quest.ps1"),
+        PathBuf::from("scripts").join("update-quest.ps1"),
+        PathBuf::from("quad-desk").join("scripts").join("update-quest.ps1"),
+    ];
+    let script_path = candidates.into_iter().find(|p| p.exists()).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "update-quest.ps1 not found next to quad-desk-host.exe or in scripts/",
+        )
+    })?;
+
+    let resolved_token = token.or_else(|| std::env::var("GITHUB_TOKEN").ok());
+    let mut cmd = std::process::Command::new("powershell");
+    cmd.arg("-NoProfile")
+        .arg("-ExecutionPolicy")
+        .arg("Bypass")
+        .arg("-File")
+        .arg(&script_path)
+        .arg("-Repo")
+        .arg(repo)
+        .arg("-Channel")
+        .arg(channel.as_str());
+
+    if let Some(t) = resolved_token.filter(|s| !s.trim().is_empty()) {
+        cmd.arg("-Token").arg(t);
+    }
+    if let Some(s) = serial.filter(|s| !s.trim().is_empty()) {
+        cmd.arg("-Serial").arg(s);
+    }
+    if check_only {
+        cmd.arg("-CheckOnly");
+    }
+    if force {
+        cmd.arg("-Force");
+    }
+    if sync_device_config {
+        cmd.arg("-SyncDeviceConfig");
+    }
+
+    let status = cmd.status()?;
+    if !status.success() {
+        return Err(format!("Quest updater exited with status {status}").into());
     }
     Ok(())
 }
